@@ -48,6 +48,48 @@ static int mask_allowed(const char *list, unsigned int mask)
 	return 0;
 }
 
+/* Format 21 packets of all three tools (see make_vectors_21.py) */
+static int test_21(const char *path)
+{
+	char hex[16], step[64];
+	int tool, pen, puck, pressure, x, y, i, n = 0, fail = 0, seen[4] = { 0 };
+	FILE *f = fopen(path, "r");
+
+	if (!f) {
+		perror(path);
+		return 1;
+	}
+	while (fscanf(f, "%15s %d %d %d %d %d %d %63s",
+		      hex, &tool, &pen, &puck, &pressure, &x, &y, step) == 8) {
+		struct calcomp_packet p;
+		u8 pkt[CALCOMP_PACKET_LEN_21];
+
+		for (i = 0; i < CALCOMP_PACKET_LEN_21; i++) {
+			unsigned int b;
+
+			sscanf(hex + 2 * i, "%2x", &b);
+			pkt[i] = b;
+		}
+		calcomp_decode_packet_21(pkt, &p);
+		n++;
+		seen[tool]++;
+		if ((int)p.tool != tool || (int)p.pen_buttons != pen || p.puck_button != puck ||
+		    p.pressure != pressure || p.x != x || p.y != y || !p.in_prox) {
+			if (++fail <= 20)
+				printf("FAIL %s %s: got tool %d pen %u puck %d pressure %d x %d y %d\n",
+				       step, hex, p.tool, p.pen_buttons, p.puck_button,
+				       p.pressure, p.x, p.y);
+		}
+	}
+	fclose(f);
+	for (i = 1; i < 4; i++)
+		if (!seen[i])
+			fail++;
+	printf("format 21: %d packets (pen %d, puck %d, pressure pen %d), %d failures\n",
+	       n, seen[1], seen[2], seen[3], fail);
+	return fail;
+}
+
 int main(int argc, char **argv)
 {
 	char hex[16], btn[32], step[64];
@@ -55,8 +97,8 @@ int main(int argc, char **argv)
 	int n = 0, fail = 0, i, max_x, max_y;
 	FILE *f;
 
-	if (argc != 2) {
-		fprintf(stderr, "usage: %s vectors.txt\n", argv[0]);
+	if (argc != 3) {
+		fprintf(stderr, "usage: %s vectors.txt vectors_21.txt\n", argv[0]);
 		return 2;
 	}
 	f = fopen(argv[1], "r");
@@ -132,6 +174,32 @@ int main(int argc, char **argv)
 			printf("FAIL ESC%%VS reply with a sync byte inside was accepted\n");
 			fail++;
 		}
+	}
+
+	fail += test_21(argv[2]);
+
+	/* pressure curves: 0 stays 0, every touch registers, never decreasing, full range */
+	for (i = -150; i <= 150; i += 25) {
+		int v, prev = 0;
+
+		for (v = 0; v <= CALCOMP_PRESSURE_MAX; v++) {
+			int out = calcomp_scale_pressure(v, i);
+
+			if (out < prev || (v && out < CALCOMP_PRESSURE_FLOOR) || (!v && out)) {
+				printf("FAIL pressure %d curve %d: %d after %d\n", v, i, out, prev);
+				fail++;
+			}
+			prev = out;
+		}
+		if (prev != CALCOMP_PRESSURE_OUT) {
+			printf("FAIL full pressure with curve %d: %d\n", i, prev);
+			fail++;
+		}
+	}
+	if (calcomp_scale_pressure(20, 100) >= calcomp_scale_pressure(20, 0) ||
+	    calcomp_scale_pressure(20, -100) <= calcomp_scale_pressure(20, 0)) {
+		printf("FAIL pressure curve direction\n");
+		fail++;
 	}
 
 	printf("%d packets, %d failures\n", n, fail);

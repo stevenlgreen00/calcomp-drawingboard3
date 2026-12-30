@@ -7,6 +7,8 @@ Grabs the driver's absolute-mouse device and re-creates it as a virtual one:
 - inside a menu rectangle the pointer stays put, and a button press runs the
   menu's action (a key combo on a virtual keyboard, or a shell command);
 - anywhere else motion and buttons are dropped.
+The pressure pen, which the driver reports as a pen tablet of its own, gets the
+same treatment through a virtual pen tablet.
 
 Coordinates are tablet counts (1000 per inch, origin top-left), as the driver
 reports them with area_x0/y0/x1/y1 = 0. See README.md.
@@ -43,6 +45,8 @@ from keycodes import KEYS  # noqa: E402
 DEVICE_NAME = "CalComp DrawingBoard III"
 OUT_NAME = "CalComp DrawingBoard III (mapped)"
 KBD_NAME = "CalComp DrawingBoard III (menu keys)"
+PEN_SUFFIX = " Pressure Pen"           # the driver's second device
+PEN_OUT_NAME = "CalComp DrawingBoard III Pressure Pen (mapped)"
 PARAM_DIR = "/sys/module/calcomp_drv/parameters"
 AREA_PARAMS = ("area_x0", "area_y0", "area_x1", "area_y1")
 DEFAULT_CONFIG = os.path.join(
@@ -53,7 +57,10 @@ DEFAULT_CONFIG = os.path.join(
 
 EV_SYN, EV_KEY, EV_ABS, EV_MSC = 0x00, 0x01, 0x03, 0x04
 SYN_REPORT, SYN_DROPPED = 0, 3
-ABS_X, ABS_Y = 0x00, 0x01
+ABS_X, ABS_Y, ABS_PRESSURE = 0x00, 0x01, 0x18
+MSC_SERIAL = 0x00
+BTN_TOOL_PEN, BTN_TOUCH = 0x140, 0x14a
+INPUT_PROP_POINTER = 0x00
 BUS_VIRTUAL = 0x06
 
 EVENT = struct.Struct("llHHi")          # struct input_event (64-bit time_t)
@@ -77,6 +84,8 @@ UI_ABS_SETUP = _ioc(_IOW, "U", 4, 28)    # struct uinput_abs_setup
 UI_SET_EVBIT = _ioc(_IOW, "U", 100, 4)
 UI_SET_KEYBIT = _ioc(_IOW, "U", 101, 4)
 UI_SET_ABSBIT = _ioc(_IOW, "U", 103, 4)
+UI_SET_MSCBIT = _ioc(_IOW, "U", 104, 4)
+UI_SET_PROPBIT = _ioc(_IOW, "U", 110, 4)
 UI_GET_SYSNAME = lambda n: _ioc(_IOR, "U", 44, n)        # noqa: E731
 
 # The driver's mouse-mode buttons. No BTN_TOOL_*, BTN_TOUCH or BTN_STYLUS*:
@@ -350,11 +359,11 @@ class Source:
         fcntl.ioctl(self.fd, EVIOCGABS(axis), buf)
         return ABSINFO.unpack(buf)
 
-    def pressed(self):
+    def pressed(self, codes=None):
         """Codes of the buttons currently down (after SYN_DROPPED)."""
         buf = bytearray(0x300 // 8)
         fcntl.ioctl(self.fd, EVIOCGKEY(len(buf)), buf)
-        return {c for c in BUTTON_NAMES if buf[c // 8] >> (c % 8) & 1}
+        return {c for c in codes or BUTTON_NAMES if buf[c // 8] >> (c % 8) & 1}
 
     def read(self):
         """Yields (type, code, value); raises OSError(ENODEV) when it's gone."""
@@ -385,7 +394,7 @@ class Source:
 class UInput:
     """A uinput device. `absaxes` = {code: (min, max, resolution)}."""
 
-    def __init__(self, name, keys, absaxes=None, product=0xc1):
+    def __init__(self, name, keys, absaxes=None, product=0xc1, msc=(), props=()):
         self.fd = os.open("/dev/uinput", os.O_WRONLY | os.O_NONBLOCK | os.O_CLOEXEC)
         try:
             fcntl.ioctl(self.fd, UI_SET_EVBIT, EV_KEY)
@@ -396,6 +405,11 @@ class UInput:
                 fcntl.ioctl(self.fd, UI_SET_ABSBIT, code)
                 fcntl.ioctl(self.fd, UI_ABS_SETUP,
                             struct.pack("Hxx6i", code, 0, lo, hi, 0, 0, res))
+            for code in msc:
+                fcntl.ioctl(self.fd, UI_SET_EVBIT, EV_MSC)
+                fcntl.ioctl(self.fd, UI_SET_MSCBIT, code)
+            for prop in props:
+                fcntl.ioctl(self.fd, UI_SET_PROPBIT, prop)
             fcntl.ioctl(self.fd, UI_DEV_SETUP, struct.pack(
                 "HHHH80sI", BUS_VIRTUAL, 0, product, 1, name.encode()[:79], 0))
             fcntl.ioctl(self.fd, UI_DEV_CREATE)
@@ -519,11 +533,11 @@ class Mapper:
                 return m
         return None
 
-    def scaled(self):
+    def scaled(self, x, y):
         d = self.cfg.drawing
         out = []
-        for v, lo, hi, mx in ((self.x, d.x0, d.x1 - 1, self.out_max[0]),
-                              (self.y, d.y0, d.y1 - 1, self.out_max[1])):
+        for v, lo, hi, mx in ((x, d.x0, d.x1 - 1, self.out_max[0]),
+                              (y, d.y0, d.y1 - 1, self.out_max[1])):
             v = min(max(v, lo), hi)
             out.append(round((v - lo) * mx / max(hi - lo, 1)))
         return tuple(out)
@@ -565,7 +579,7 @@ class Mapper:
         # While a passed-on button is held (a drag), stay in the drawing area,
         # clamped to its edge, so the stroke isn't cut off.
         if (region == "drawing" or self.down) and self.x is not None and self.y is not None:
-            pos = self.scaled()
+            pos = self.scaled(self.x, self.y)
             if pos != self.last_out:
                 if self.last_out is None or pos[0] != self.last_out[0]:
                     self.mouse.emit(EV_ABS, ABS_X, pos[0])
@@ -615,6 +629,100 @@ class Mapper:
         self.changes.clear()
 
 
+class PenMapper:
+    """The same for the pressure pen: its events go to `pen`, a virtual tablet.
+
+    Uses `mapper`'s layout and actions. The pen is in proximity on the output
+    only in the drawing area, or during a stroke that started there; a tip press
+    on a menu runs it (as the left button), and one anywhere else does nothing.
+    """
+
+    def __init__(self, mapper, pen):
+        self.mapper = mapper
+        self.pen = pen
+        self.x = self.y = None
+        self.pressure = 0
+        self.near = self.touch = False
+        self.was_touch = False
+        self.stroke = False         # the tip is down on the output
+        self.out_near = False
+        self.dropped = False
+
+    def handle(self, t, c, v):
+        if t == EV_SYN:
+            if c == SYN_DROPPED:
+                self.dropped = True
+            elif c == SYN_REPORT:
+                if self.dropped:
+                    self.dropped = False
+                    self.resync()
+                self.frame()
+        elif self.dropped:
+            return
+        elif t == EV_ABS:
+            if c == ABS_X:
+                self.x = v
+            elif c == ABS_Y:
+                self.y = v
+            elif c == ABS_PRESSURE:
+                self.pressure = v
+        elif t == EV_KEY:
+            if c == BTN_TOOL_PEN:
+                self.near = bool(v)
+            elif c == BTN_TOUCH:
+                self.touch = bool(v)
+
+    resync_source = None            # -> (x, y, pressure, set of pressed codes)
+
+    def resync(self):
+        if self.resync_source:
+            self.x, self.y, self.pressure, down = self.resync_source()
+            self.near, self.touch = BTN_TOOL_PEN in down, BTN_TOUCH in down
+
+    def frame(self):
+        if self.x is None or self.y is None:
+            return
+        region = self.mapper.locate(self.x, self.y)
+        touch = self.near and self.touch
+        if touch and not self.was_touch:
+            if region == "drawing":
+                self.stroke = True
+            elif isinstance(region, Menu):
+                self.mapper.fire(region, BUTTONS["left"])
+        elif not touch:
+            self.stroke = False
+        self.was_touch = touch
+        if self.near and (region == "drawing" or self.stroke):
+            x, y = self.mapper.scaled(self.x, self.y)
+            self.pen.emit(EV_ABS, ABS_X, x)
+            self.pen.emit(EV_ABS, ABS_Y, y)
+            self.pen.emit(EV_ABS, ABS_PRESSURE, self.pressure if self.stroke else 0)
+            self.pen.emit(EV_KEY, BTN_TOOL_PEN, 1)
+            self.pen.emit(EV_KEY, BTN_TOUCH, int(self.stroke))
+            self.finish(True)
+        elif self.out_near:
+            self.leave()
+
+    def finish(self, near):
+        # In every frame: libinput takes 50 ms of silence for the pen leaving.
+        self.pen.emit(EV_MSC, MSC_SERIAL, 1)
+        self.pen.syn()
+        self.out_near = near
+
+    def leave(self):
+        self.pen.emit(EV_ABS, ABS_PRESSURE, 0)
+        self.pen.emit(EV_KEY, BTN_TOUCH, 0)
+        self.pen.emit(EV_KEY, BTN_TOOL_PEN, 0)
+        self.finish(False)
+
+    def release_all(self):
+        if self.out_near:
+            self.leave()
+        self.near = self.touch = self.was_touch = self.stroke = False
+        self.pressure = 0
+        self.dropped = False
+
+
 # --- run -----------------------------------------------------------------------
 
 class Daemon:
@@ -627,6 +735,9 @@ class Daemon:
             log(f"warning: {w}")
         self.reload_wanted = False
         self.stop = False
+        self.pen_out = None         # made once a pressure pen device turns up
+        self.pen_next = 0.0
+        self.pen_error = None
 
     def _mtime(self):
         try:
@@ -654,6 +765,50 @@ class Daemon:
         log(f"config reloaded: {len(cfg.menus)} menu(s)"
             + (f" (+{len(cfg.hidden)} hidden)" if cfg.hidden else "")
             + f", drawing {cfg.drawing}")
+
+    PEN_RETRY_S = 1.0
+
+    def open_pen(self, mapper, out_max, res):
+        """Grab the pressure pen if the driver has one: (source, mapper) or None."""
+        now = time.monotonic()
+        if now < self.pen_next:
+            return None
+        self.pen_next = now + self.PEN_RETRY_S
+        if self.args.device:            # an explicit device: only an explicit pen
+            path = self.args.pen_device
+        else:
+            path = find_device(self.cfg.device + PEN_SUFFIX)
+        if not path:
+            return None
+        src = None
+        try:
+            src = Source(path)
+            pmax = src.get_abs(ABS_PRESSURE)[2]
+            if self.pen_out is None:
+                name = PEN_OUT_NAME
+                if self.args.test_names:
+                    name = name.replace(DEVICE_NAME, DEVICE_NAME + " test")
+                self.pen_out = UInput(
+                    name, (BTN_TOOL_PEN, BTN_TOUCH),
+                    {ABS_X: (0, out_max[0], res[0]), ABS_Y: (0, out_max[1], res[1]),
+                     ABS_PRESSURE: (0, pmax, 0)},
+                    product=0xc3, msc=(MSC_SERIAL,), props=(INPUT_PROP_POINTER,))
+                log(f"virtual pen: {self.pen_out.devnode()} ({name})")
+        except OSError as e:
+            if src:
+                src.close()
+            if str(e) != self.pen_error:
+                self.pen_error = str(e)
+                log(f"pressure pen not usable: {e}")
+            return None
+        self.pen_error = None
+        pm = PenMapper(mapper, self.pen_out)
+        pm.resync_source = lambda: (
+            src.get_abs(ABS_X)[0], src.get_abs(ABS_Y)[0], src.get_abs(ABS_PRESSURE)[0],
+            src.pressed((BTN_TOOL_PEN, BTN_TOUCH)))
+        pm.resync()                     # the pen may already be on the tablet
+        log(f"grabbed {path} ({src.name}), pressure 0-{pmax}")
+        return src, pm
 
     def run(self):
         signal.signal(signal.SIGHUP, lambda *_: setattr(self, "reload_wanted", True))
@@ -683,7 +838,7 @@ class Daemon:
             f"{keyboard.devnode()} ({kbd_name})")
         actions = Actions(keyboard)
         mapper = Mapper(self.cfg, mouse, actions, out_max)
-        src = None
+        src = pen = None
         waiting_logged = False
         try:
             while not self.stop:
@@ -709,12 +864,23 @@ class Daemon:
                                 log("  (no access: install the udev rule, see README)")
                             waiting_logged = True
                         src = None
-                fds = [src.fd] if src else []
+                if src and pen is None:
+                    pen = self.open_pen(mapper, out_max, res)
+                fds = [s.fd for s in (src, pen and pen[0]) if s]
                 try:
                     r, _, _ = select.select(fds, [], [], 1.0 if src else 2.0)
                 except InterruptedError:
                     r = []
-                if r:
+                if pen and pen[0].fd in r:
+                    try:
+                        for ev in pen[0].read():
+                            pen[1].handle(*ev)
+                    except OSError as e:
+                        log(f"pressure pen gone: {e}")
+                        pen[1].release_all()
+                        pen[0].close()
+                        pen = None
+                if src and src.fd in r:
                     try:
                         for ev in src.read():
                             mapper.handle(*ev)
@@ -727,8 +893,13 @@ class Daemon:
                 actions.reap()
         finally:
             mapper.release_all()
+            if pen:
+                pen[1].release_all()
+                pen[0].close()
             if src:
                 src.close()
+            if self.pen_out:
+                self.pen_out.close()
             mouse.close()
             keyboard.close()
         log("stopped")
@@ -756,6 +927,14 @@ def cmd_measure(args):
             sys.exit("the tablet is grabbed by another program, probably the daemon:\n"
                      "  systemctl --user stop calcomp-menud")
         raise
+    sources = {src.fd: src}
+    pen_path = None if args.device else find_device(src.name + PEN_SUFFIX)
+    if pen_path:
+        try:
+            pen = Source(pen_path, grab=True)
+            sources[pen.fd] = pen
+        except OSError as e:
+            log(f"(without the pressure pen: {e})")
     print(f"{path}: {src.name}. Move the tool; press a button to mark a point.\n"
           "Two marks print a rectangle for areas.toml. Ctrl-C to quit.\n"
           "The pointer doesn't move while this runs.")
@@ -778,18 +957,20 @@ def cmd_measure(args):
 
     try:
         while True:
-            select.select([src.fd], [], [])
-            for t, c, v in src.read():
+            ready, _, _ = select.select(list(sources), [], [])
+            for t, c, v in (ev for fd in ready for ev in sources[fd].read()):
                 if t == EV_ABS and c == ABS_X:
                     x = v
                 elif t == EV_ABS and c == ABS_Y:
                     y = v
+                elif t == EV_KEY and c == BTN_TOOL_PEN:
+                    continue
                 elif t == EV_KEY and v == 1:
                     held.add(c)
                     if x is not None and y is not None:
                         marks.append((x, y))
                         print(f"\nmark {len(marks)}: x {x}, y {y} "
-                              f"({BUTTON_NAMES.get(c, hex(c))}){where()}")
+                              f"({'tip' if c == BTN_TOUCH else BUTTON_NAMES.get(c, hex(c))}){where()}")
                         if len(marks) % 2 == 0:
                             (ax, ay), (bx, by) = marks[-2:]
                             print(f"  x0 = {min(ax, bx)}, y0 = {min(ay, by)}, "
@@ -805,7 +986,8 @@ def cmd_measure(args):
     except KeyboardInterrupt:
         print()
     finally:
-        src.close()
+        for s in sources.values():
+            s.close()
 
 
 # --- overlay ---------------------------------------------------------------
@@ -1146,6 +1328,8 @@ def cmd_check(args):
         print("" if os.access(dev, os.R_OK) else "  (NOT readable: install the udev rule)")
     else:
         print()
+    pen = find_device(cfg.device + PEN_SUFFIX)
+    print(f"  pressure pen  {pen or 'no device (driver older than this, or pressure_pen=0)'}")
     print(f"  uinput  {'writable' if os.access('/dev/uinput', os.W_OK) else 'NOT writable'}")
 
 
@@ -1156,6 +1340,7 @@ def main(argv=None):
     sub = ap.add_subparsers(dest="cmd")
     p = sub.add_parser("run", help="run the daemon")
     p.add_argument("--device", help="evdev node (default: find it by name)")
+    p.add_argument("--pen-device", help=argparse.SUPPRESS)
     p.add_argument("--out-max-x", type=int, default=17999, help=argparse.SUPPRESS)
     p.add_argument("--out-max-y", type=int, default=11999, help=argparse.SUPPRESS)
     p.add_argument("--test-names", action="store_true", help=argparse.SUPPRESS)

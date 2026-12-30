@@ -8,8 +8,9 @@ optional **menu buttons** on the parts of the board outside the drawing area.
 ![Printed menu template for a 4 × 22 button grid](menud/overlay-preview-page1.png)
 
 - **Kernel driver** (`driver/`): a serio input driver. It sets the tablet up,
-  decodes its binary format 23, and reports an absolute-position mouse (or,
-  optionally, a pen tablet). Pen tip and barrel buttons, and all 16 puck
+  decodes its binary formats 21 and 23, and reports an absolute-position mouse
+  (or, optionally, a pen tablet). A pressure-sensitive pen is recognised by itself
+  and reported as a pen tablet with pressure. Pen tip and barrel buttons, and all 16 puck
   buttons, are mapped. It installs through DKMS and starts automatically when
   the adapter is plugged in.
 - **Tools** (`tools/`): the attach helper (an `inputattach` for CalComp), a
@@ -36,7 +37,7 @@ driver asks the tablet for its size. The 4-button puck and the corded tools
 weren't available to test.
 
 Not supported: the tablet's own menu-strip macro keys, ASCII and other output
-formats, and pressure or tilt pens.
+formats, tilt pens, and the pressure pen's side buttons.
 
 ## Quick start
 

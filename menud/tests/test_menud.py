@@ -258,6 +258,99 @@ class MapperTests(unittest.TestCase):
                                           (m.EV_ABS, m.ABS_Y, round(2000 * 11999 / 4999))])
 
 
+def pen_setup():
+    mp, mouse, act, clock = setup()
+    out = FakeOut()
+    return m.PenMapper(mp, out), out, mouse, act, clock
+
+
+def pen_frame(pm, x, y, pressure=0, near=1):
+    for t, c, v in ((m.EV_ABS, m.ABS_X, x), (m.EV_ABS, m.ABS_Y, y),
+                    (m.EV_KEY, m.BTN_TOOL_PEN, near), (m.EV_ABS, m.ABS_PRESSURE, pressure),
+                    (m.EV_KEY, m.BTN_TOUCH, int(pressure > 0)), (m.EV_MSC, m.MSC_SERIAL, 3),
+                    (m.EV_SYN, m.SYN_REPORT, 0)):
+        pm.handle(t, c, v)
+
+
+def pen_state(out):
+    """The last frame as (x, y, pressure, near, touch), or None if none was sent."""
+    ev = out.take()
+    if not ev:
+        return None
+    assert ev[-1] == "syn" and ev[-2][:2] == (m.EV_MSC, m.MSC_SERIAL)
+    d = {(t, c): v for t, c, v in (e for e in ev if e != "syn")}
+    return tuple(d.get(k) for k in ((m.EV_ABS, m.ABS_X), (m.EV_ABS, m.ABS_Y),
+                                    (m.EV_ABS, m.ABS_PRESSURE), (m.EV_KEY, m.BTN_TOOL_PEN),
+                                    (m.EV_KEY, m.BTN_TOUCH)))
+
+
+GONE = (None, None, 0, 0, 0)
+
+
+class PenMapperTests(unittest.TestCase):
+    def test_stroke_with_pressure(self):
+        pm, out, mouse, act, _ = pen_setup()
+        pen_frame(pm, 2200, 1000)
+        self.assertEqual(pen_state(out), (0, 0, 0, 1, 0))
+        pen_frame(pm, 15799, 6699, 500)
+        self.assertEqual(pen_state(out), (17999, 11999, 500, 1, 1))
+        pen_frame(pm, 15799, 6699, 500)             # held still: still a frame
+        self.assertEqual(pen_state(out), (17999, 11999, 500, 1, 1))
+        pen_frame(pm, 15799, 6699)
+        self.assertEqual(pen_state(out), (17999, 11999, 0, 1, 0))
+        pen_frame(pm, 15799, 6699, near=0)
+        self.assertEqual(pen_state(out), GONE)
+        self.assertEqual((mouse.take(), act.ran), ([], []))
+
+    def test_stroke_out_of_drawing_clamps(self):
+        pm, out, _, act, _ = pen_setup()
+        pen_frame(pm, 5000, 3000, 400)
+        out.take()
+        pen_frame(pm, 1500, 9500, 300)              # over "undo"
+        self.assertEqual(pen_state(out), (0, 11999, 300, 1, 1))
+        pen_frame(pm, 1500, 9500)                   # lifted there
+        self.assertEqual(pen_state(out), GONE)
+        self.assertEqual(act.ran, [])
+
+    def test_menu_and_dead_space(self):
+        pm, out, _, act, clock = pen_setup()
+        pen_frame(pm, 5000, 3000)
+        out.take()
+        pen_frame(pm, 1500, 9500)                   # hover over "undo"
+        self.assertEqual(pen_state(out), GONE)
+        for p in (100, 900, 0):
+            pen_frame(pm, 1500, 9500, p)
+        self.assertEqual(act.ran, ["undo"])
+        clock.t += 0.1
+        pen_frame(pm, 1500, 9500, 100)              # bounce
+        pen_frame(pm, 1500, 9500)
+        pen_frame(pm, 9000, 7500, 100)              # faulty strip
+        self.assertEqual((pen_state(out), act.ran), (None, ["undo"]))
+
+    def test_press_outside_then_move_in_only_hovers(self):
+        pm, out, _, _, _ = pen_setup()
+        pen_frame(pm, 9000, 11000, 700)
+        pen_frame(pm, 5000, 3000, 700)
+        self.assertEqual(pen_state(out)[2:], (0, 1, 0))
+        pen_frame(pm, 5000, 3000)
+        pen_frame(pm, 5000, 3000, 700)
+        self.assertEqual(pen_state(out)[2:], (700, 1, 1))
+
+    def test_syn_dropped_and_release(self):
+        pm, out, _, _, _ = pen_setup()
+        pen_frame(pm, 5000, 3000, 700)
+        out.take()
+        pm.resync_source = lambda: (2200, 1000, 0, {m.BTN_TOOL_PEN})
+        pm.handle(m.EV_SYN, m.SYN_DROPPED, 0)
+        pm.handle(m.EV_ABS, m.ABS_X, 1)             # junk, ignored
+        pm.handle(m.EV_SYN, m.SYN_REPORT, 0)
+        self.assertEqual(pen_state(out), (0, 0, 0, 1, 0))
+        pm.release_all()
+        self.assertEqual(pen_state(out), GONE)
+        pm.release_all()
+        self.assertEqual(pen_state(out), None)
+
+
 class OverlayTests(unittest.TestCase):
     def test_marks_avoid_buttons_and_strips(self):
         import re

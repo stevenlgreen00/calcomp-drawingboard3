@@ -10,6 +10,7 @@ Module.symvers
 .tmp_versions/
 driver/test/test_proto
 driver/test/vectors.txt
+driver/test/vectors_21.txt
 __pycache__/
 
 # Not redistributed: GTCO's copyrighted manuals (see docs/TABLET.md for
@@ -32,4 +33,5 @@ captures/*
 !captures/20261016-204600.txt
 !captures/evtest-sweep.log
 !captures/gaps-20261017-024933.json
+!captures/tool-id-20261230-024519.json
 !captures/README.md

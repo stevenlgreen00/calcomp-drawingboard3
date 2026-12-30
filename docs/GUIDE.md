@@ -113,8 +113,9 @@ Pick "CalComp DrawingBoard III" to see the raw events. The full parameter list
 **Why a mouse and not a tablet:** by default the driver reports an absolute
 mouse, like a virtual machine's "USB tablet". Under KDE, a pen tablet's clicks
 were ignored by window controls and many buttons; a mouse's clicks work
-everywhere, including drawing in GIMP. This tablet has no pressure or tilt, so
-nothing is lost. `tablet_mode=1` gives a real pen tablet if you want to
+everywhere, including drawing in GIMP. The click pen and puck have no pressure or tilt, so
+nothing is lost. The pressure pen is recognised by itself and gets its own pen
+tablet device, with pressure. `tablet_mode=1` gives a real pen tablet if you want to
 experiment.
 
 Uninstall: `sudo packaging/uninstall.sh`.

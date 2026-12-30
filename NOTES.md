@@ -391,6 +391,113 @@ buttons).
   is unknown (loose cable or connector, hub, or the port). If it recurs, check
   `sudo dmesg` for the disconnect reason, and try a direct port.
 
+## Pressure pen confirmed (2026-12-30, captures/pressure-20261230-023703.json)
+The user has a second, pressure-sensitive pen. (Earlier notes saying the
+tablet has no pressure were wrong; the first pen just isn't a pressure pen.)
+`tools/pressure_test.py`, with `ESC%VA1`, on firmware 70171A:
+
+| Format | Bytes | Pressure seen | Buttons |
+|---|---|---|---|
+| 23 | 6 | 0-31, 19 levels | replaced by pressure |
+| 22 | 7 | 0-255, 10 levels | tip 1, lower 2, upper 4 all work |
+| 20 | 10 | 0-127, 8 levels | tip 1, lower 2, upper 4 all work |
+
+- **Format 22 is the best fit:** pressure plus buttons, and 7 bytes at 125 pps
+  is about 8750 bps, inside 9600 baud. Pressure is the byte *before* the sync byte
+  and can have bit 7 set, so it needs different framing from format 23.
+- Pressure reached the maximum in 220 of the 251 tip-down packets (format 22),
+  so light pressure passes quickly. A response curve may be needed.
+- Not tested: the puck in format 22 (the reference gives the same button codes
+  as 23) and the non-pressure pen with VA1.
+
+## The tablet identifies each tool, even hovering (2026-12-30)
+`tools/tool_id_test.py`, captures/tool-id-20261230-024519.json, with `ESC%VA1`.
+Every packet of every recording was consistent, hovering and pressed:
+
+| Tool | Format 21, byte 1 bits 6-3 | Format 17 prefix |
+|---|---|---|
+| Pressure pen | `1110` | `!` |
+| Click pen | `1100` | `#` |
+| Puck | `1000` | `*` |
+
+- Format 21 layout: `1 PR pen ppen 0 X16..14`, X13..7, X6..0, Y16..14, Y13..7,
+  Y6..0, then the last byte. For the pressure pen that is signed pressure, -32
+  (hover) to 31; for the click pen and puck it is `BD C4..C0` (tip / button 0 =
+  `0100001`).
+- So format 21 also fixes "a puck looks like a pen until a button is pressed".
+- In format 22 the click pen's pressure byte stays 0, and the puck's button
+  code still arrives.
+- Open: the pressure pen's side buttons in format 21. The reference shows
+  pressure in place of the button byte, so they're probably missing. Not tested.
+
+## Automatic switching for the pressure pen (2026-12-30)
+- Driver: `pressure_pen=Y` (default, mouse mode only) streams format 21 + `VA1` and
+  registers a second device, "CalComp DrawingBoard III Pressure Pen". Setup and
+  queries still run in format 23; `^21` is sent with the final stream commands, so
+  the reply capture didn't have to change.
+- Pressure is 0-1023 after `calcomp_scale_pressure()`: `pressure_curve`, and a floor
+  of 56, because libinput ignores pressure below about 5 % of the range.
+- A dropout with the tip down doesn't block the pen until release, as it does for
+  the mouse tools; the stroke goes on.
+- menud: `PenMapper` and the virtual "Pressure Pen (mapped)" device.
+- Tests: 2935 recorded format 21 packets, curve checks, 25 menud unit tests, and
+  live_test.py with a fake pressure pen, all passing. W=1 build is clean.
+- **First real use (captures/libinput-pressure.log):** all three tools worked, 25
+  strokes with 46 pressure levels, 4 % of samples at full pressure, so
+  `pressure_curve` stays 0. But updates came only every ~68 ms (16-23 ms in most
+  format 23 recordings), and libinput forced ~90 false proximity-outs while hovering.
+- **Cause (tools/rate_test.py, captures/rates-20261230-030220.json):** with 7-byte
+  packets at 125/s the PL2303 delivers 62 bytes at a time.
+
+  | Format | Rate | Median gap | 95 % | Longest |
+  |---|---|---|---|---|
+  | 23 | 125/s | 22 ms | 55 ms | 80 ms |
+  | 21 | 125/s | 70 ms | 71 ms | 71 ms |
+  | 21 | 110/s | 9 ms | 18 ms | 28 ms |
+  | 21 | 100/s | 10 ms | 11 ms | 20 ms |
+  | 21 | 75/s | 13 ms | 14 ms | 15 ms |
+
+- **Fix:** `ESC%W100` with format 21, and the driver repeats MSC_SERIAL every 20 ms
+  during gaps while the pressure pen is in range.
+- **Checked (captures/libinput-pressure2.log):** median 10 ms for mouse and pen.
+- **Pauses in fast strokes (tools/stroke_test.py, captures/strokes-20261230-03*.json):**
+  the tablet itself stops sending for about 80-300 ms. Drawing fast loops without
+  lifting (15 s, median 400-500 mm/s): pressure pen 7 pauses of 87-142 ms within
+  the drawing, click pen 56 of 42-336 ms. No packet was ever cut off, so whole
+  packets are missing at the source, not lost in the adapter. Speed just before a
+  pause isn't clearly higher than usual; weak batteries aren't ruled out.
+  In October the puck had no pauses in the same kind of test (see "Fast strokes:
+  pen dropouts"), so the pens or their batteries are the likely cause; not proven.
+- In GIMP two strokes broke because the pause passed `prox_timeout_ms` (150):
+  261 and 200 ms between packets.
+- After a pause the tablet can repeat the pressure pen's *old* pressure (once ~9
+  packets after 4.7 s away). A quick lift between letters then looks the same as a
+  pause within a stroke, so a longer timeout can also join letters.
+- **Click pen, old and new format compared (tools/format_loss_test.py,
+  captures/format-loss-20261230-032548.json):** fast loops without lifting, 8 s runs
+  in the order 23, 21, 21, 23.
+
+  | Run | Format | Pauses > 80 ms | Time lost | Tip reported down | Speed |
+  |---|---|---|---|---|---|
+  | 1 | 23, 125/s | 26 | 5.1 s | 45 % | 263 mm/s |
+  | 2 | 21, 100/s | 28 | 6.5 s | 10 % | 250 mm/s |
+  | 3 | 21, 100/s | 26 | 4.6 s | 23 % | 365 mm/s |
+  | 4 | 23, 125/s | 19 | 2.8 s | 62 % | 434 mm/s |
+
+  After most pauses the tablet reports the tip as up for another 3-25 packets,
+  which `prox_timeout_ms` can't bridge.
+- **Fixed by fresh batteries (captures/format-loss-20261230-033439.json):** same test
+  after the user changed the click pen's batteries: all four runs had 0 pauses over
+  80 ms, no tip lifts and the tip down 100 %, at 349-370 mm/s. So the pauses were a
+  weak battery, and format 21 is not worse: its longest gap was 31 ms, against 70 ms
+  in format 23. No driver change needed. **Pauses in fast strokes = check the pen's
+  batteries first.** The pressure pen's pauses probably have the same cause (not
+  tested with fresh cells yet).
+- **`prox_timeout_ms=250` on this machine (user's choice):** set live and in
+  /etc/modprobe.d/calcomp-drawingboard.conf, both verified. Its effect on strokes in
+  GIMP hasn't been confirmed yet. The driver's default stays 150, because the pauses
+  seem to come from these pens.
+
 ## Dropout caught in the kernel log (2026-11-11, captures/drop-20261111.log)
 - On the rear port (usb3-port5, another xHCI controller): attached 07:05:02,
   driver up 07:09:14, then **`08:31:13 usb 3-5: USB disconnect`**, followed

@@ -382,6 +382,175 @@ buttons).
   it's reported. The live path (root) is untested; device lookup and the
   EVIOCGABS constant (0x80184541) were checked.
 
+## USB adapter dropout (2026-10-18)
+- The tablet stopped controlling the pointer because the PL2303 adapter had
+  left the USB bus at 2026-10-17 09:50:53: no lsusb entry, no /dev/ttyUSB0,
+  and the menu daemon logged "tablet gone: [Errno 19]" and waited. The driver
+  and calcomp-menud were fine. **A physical replug fixed it**: the attach
+  service, driver setup and menud re-grab all recovered on their own. The cause
+  is unknown (loose cable or connector, hub, or the port). If it recurs, check
+  `sudo dmesg` for the disconnect reason, and try a direct port.
+
+## Pressure pen confirmed (2026-12-30, captures/pressure-20261230-023703.json)
+The user has a second, pressure-sensitive pen. (Earlier notes saying the
+tablet has no pressure were wrong; the first pen just isn't a pressure pen.)
+`tools/pressure_test.py`, with `ESC%VA1`, on firmware 70171A:
+
+| Format | Bytes | Pressure seen | Buttons |
+|---|---|---|---|
+| 23 | 6 | 0-31, 19 levels | replaced by pressure |
+| 22 | 7 | 0-255, 10 levels | tip 1, lower 2, upper 4 all work |
+| 20 | 10 | 0-127, 8 levels | tip 1, lower 2, upper 4 all work |
+
+- **Format 22 is the best fit:** pressure plus buttons, and 7 bytes at 125 pps
+  is about 8750 bps, inside 9600 baud. Pressure is the byte *before* the sync byte
+  and can have bit 7 set, so it needs different framing from format 23.
+- Pressure reached the maximum in 220 of the 251 tip-down packets (format 22),
+  so light pressure passes quickly. A response curve may be needed.
+- Not tested: the puck in format 22 (the reference gives the same button codes
+  as 23) and the non-pressure pen with VA1.
+
+## The tablet identifies each tool, even hovering (2026-12-30)
+`tools/tool_id_test.py`, captures/tool-id-20261230-024519.json, with `ESC%VA1`.
+Every packet of every recording was consistent, hovering and pressed:
+
+| Tool | Format 21, byte 1 bits 6-3 | Format 17 prefix |
+|---|---|---|
+| Pressure pen | `1110` | `!` |
+| Click pen | `1100` | `#` |
+| Puck | `1000` | `*` |
+
+- Format 21 layout: `1 PR pen ppen 0 X16..14`, X13..7, X6..0, Y16..14, Y13..7,
+  Y6..0, then the last byte. For the pressure pen that is signed pressure, -32
+  (hover) to 31; for the click pen and puck it is `BD C4..C0` (tip / button 0 =
+  `0100001`).
+- So format 21 also fixes "a puck looks like a pen until a button is pressed".
+- In format 22 the click pen's pressure byte stays 0, and the puck's button
+  code still arrives.
+- Open: the pressure pen's side buttons in format 21. The reference shows
+  pressure in place of the button byte, so they're probably missing. Not tested.
+
+## Automatic switching for the pressure pen (2026-12-30)
+- Driver: `pressure_pen=Y` (default, mouse mode only) streams format 21 + `VA1` and
+  registers a second device, "CalComp DrawingBoard III Pressure Pen". Setup and
+  queries still run in format 23; `^21` is sent with the final stream commands, so
+  the reply capture didn't have to change.
+- Pressure is 0-1023 after `calcomp_scale_pressure()`: `pressure_curve`, and a floor
+  of 56, because libinput ignores pressure below about 5 % of the range.
+- A dropout with the tip down doesn't block the pen until release, as it does for
+  the mouse tools; the stroke goes on.
+- menud: `PenMapper` and the virtual "Pressure Pen (mapped)" device.
+- Tests: 2935 recorded format 21 packets, curve checks, 25 menud unit tests, and
+  live_test.py with a fake pressure pen, all passing. W=1 build is clean.
+- **First real use (captures/libinput-pressure.log):** all three tools worked, 25
+  strokes with 46 pressure levels, 4 % of samples at full pressure, so
+  `pressure_curve` stays 0. But updates came only every ~68 ms (16-23 ms in most
+  format 23 recordings), and libinput forced ~90 false proximity-outs while hovering.
+- **Cause (tools/rate_test.py, captures/rates-20261230-030220.json):** with 7-byte
+  packets at 125/s the PL2303 delivers 62 bytes at a time.
+
+  | Format | Rate | Median gap | 95 % | Longest |
+  |---|---|---|---|---|
+  | 23 | 125/s | 22 ms | 55 ms | 80 ms |
+  | 21 | 125/s | 70 ms | 71 ms | 71 ms |
+  | 21 | 110/s | 9 ms | 18 ms | 28 ms |
+  | 21 | 100/s | 10 ms | 11 ms | 20 ms |
+  | 21 | 75/s | 13 ms | 14 ms | 15 ms |
+
+- **Fix:** `ESC%W100` with format 21, and the driver repeats MSC_SERIAL every 20 ms
+  during gaps while the pressure pen is in range.
+- **Checked (captures/libinput-pressure2.log):** median 10 ms for mouse and pen.
+- **Pauses in fast strokes (tools/stroke_test.py, captures/strokes-20261230-03*.json):**
+  the tablet itself stops sending for about 80-300 ms. Drawing fast loops without
+  lifting (15 s, median 400-500 mm/s): pressure pen 7 pauses of 87-142 ms within
+  the drawing, click pen 56 of 42-336 ms. No packet was ever cut off, so whole
+  packets are missing at the source, not lost in the adapter. Speed just before a
+  pause isn't clearly higher than usual; weak batteries aren't ruled out.
+  In October the puck had no pauses in the same kind of test (see "Fast strokes:
+  pen dropouts"), so the pens or their batteries are the likely cause; not proven.
+- In GIMP two strokes broke because the pause passed `prox_timeout_ms` (150):
+  261 and 200 ms between packets.
+- After a pause the tablet can repeat the pressure pen's *old* pressure (once ~9
+  packets after 4.7 s away). A quick lift between letters then looks the same as a
+  pause within a stroke, so a longer timeout can also join letters.
+- **Click pen, old and new format compared (tools/format_loss_test.py,
+  captures/format-loss-20261230-032548.json):** fast loops without lifting, 8 s runs
+  in the order 23, 21, 21, 23.
+
+  | Run | Format | Pauses > 80 ms | Time lost | Tip reported down | Speed |
+  |---|---|---|---|---|---|
+  | 1 | 23, 125/s | 26 | 5.1 s | 45 % | 263 mm/s |
+  | 2 | 21, 100/s | 28 | 6.5 s | 10 % | 250 mm/s |
+  | 3 | 21, 100/s | 26 | 4.6 s | 23 % | 365 mm/s |
+  | 4 | 23, 125/s | 19 | 2.8 s | 62 % | 434 mm/s |
+
+  After most pauses the tablet reports the tip as up for another 3-25 packets,
+  which `prox_timeout_ms` can't bridge.
+- **Fixed by fresh batteries (captures/format-loss-20261230-033439.json):** same test
+  after the user changed the click pen's batteries: all four runs had 0 pauses over
+  80 ms, no tip lifts and the tip down 100 %, at 349-370 mm/s. So the pauses were a
+  weak battery, and format 21 is not worse: its longest gap was 31 ms, against 70 ms
+  in format 23. No driver change needed. **Pauses in fast strokes = check the pen's
+  batteries first.** The pressure pen too: with fresh
+  cells, 15 s of fast loops and 14 s of fast drawing had no pauses over 35 ms with
+  the tip down (captures/strokes-20261230-033726.json, -033800.json; before: 7 and 10).
+  In GIMP (captures/libinput-pressure3.log) 17 strokes all ended on lifting, light
+  ones stayed at 8-32 % pressure, 58 levels in all, 17 % of samples at maximum. With
+  no pauses left, `prox_timeout_ms` can go back to 150.
+- **`prox_timeout_ms=250` on this machine (user's choice):** set live and in
+  /etc/modprobe.d/calcomp-drawingboard.conf, both verified. Its effect on strokes in
+  GIMP hasn't been confirmed yet. The driver's default stays 150, because the pauses
+  seem to come from these pens.
+
+## Dropout caught in the kernel log (2026-11-11, captures/drop-20261111.log)
+- On the rear port (usb3-port5, another xHCI controller): attached 07:05:02,
+  driver up 07:09:14, then **`08:31:13 usb 3-5: USB disconnect`**, followed
+  only by the pl2303 driver noting it's gone. **No errors before it** (no -71,
+  reset, over-current or transfer failures), and no re-enumeration afterwards.
+- So the adapter itself drops its USB connection and stays off until a power
+  cut. That happened on two ports and two controllers. Suspects: the
+  (probably clone) PL2303 latching up, or something electrical from the
+  tablet side (its PSU plugs into the serial cable's connector).
+- **Recommendation:** replace the adapter with an FTDI-based one (FT232R or
+  FT231X). Add its IDs (0403:6001 / 0403:6015) to the udev rule. If an FTDI
+  adapter also drops, suspect the tablet's power supply.
+
+## Kernel update broke the driver: missing headers (2026-11-11)
+- After moving the adapter to a rear port (now usb3-port5) it enumerated fine
+  and calcomp-attach@ttyUSB0 created serio0 (proto c0), but **no driver bound**.
+  The running kernel was **7.2.11+deb13** (backports, pulled in by
+  `linux-image-amd64`); DKMS had calcomp_drv only for 7.2.6, because
+  **`linux-headers-amd64` wasn't installed**, so no headers came with the new
+  kernel and DKMS couldn't build.
+- **Fix given:** `sudo apt install -t trixie-backports linux-headers-$(uname -r)
+  linux-headers-amd64` (DKMS builds on header install; the metapackage keeps
+  future backports kernels covered; backports already had 7.2.12), then
+  `sudo modprobe calcomp_drv` to bind the waiting serio port. **Done and verified
+  07:09:** dkms status shows calcomp_drv for 7.2.6, 7.2.11 (running) and 7.2.12
+  (next), linux-headers-amd64 7.2.12-1~bpo13+1 is installed, and the tablet
+  device is back alongside menud's virtual devices.
+- **For other users / README:** install the headers *metapackage* matching the
+  kernel metapackage's suite, or DKMS silently stops covering new kernels.
+
+## Repeated adapter dropouts (2026-11-11)
+- calcomp-menud's log shows the PL2303 vanishing 6 times since Oct 17, and
+  only coming back after a replug or reboot: 09:39→09:50 Oct 17, 12:13→14:45
+  Oct 18, 19:17→20:54 Oct 26, 17:06→18:10 Oct 29, 17:02→18:06 Oct 30 (two of
+  them exactly about 64 min after attach). On 2026-11-11 it was plugged in but
+  absent since Oct 30: usb1-port5 `state=not attached`.
+- **Port off/on (`usb1-port5/disable` 1→0) does not revive it.** The port
+  still sees nothing, so the adapter is hung hard enough to drop off the bus
+  and needs a power cut (replug). PC ports can't cut VBUS from software, so
+  automatic recovery would need a hub with per-port power switching (uhubctl)
+  plus a watchdog.
+- Kernel journal: no usb 1-5/pl2303 entries left for Oct 17–30 (rotated). The
+  only hits are Nov 3, a different hub (usb 3-4): disconnects and `can't set
+  config #1, error -71` (EPROTO), i.e. USB on this machine sometimes misbehaves
+  electrically.
+- **Advice given:** move the adapter to a rear motherboard port; if it still
+  drops, replace it (FTDI FT232R preferred; add its ID to the udev rule). Next
+  time, run `sudo journalctl -k ...` *before* replugging to catch the reason.
+
 ## Reboot (2026-10-17)
 - **Verified:** after a full system reboot the digitizer came back up
   automatically. udev coldplug started calcomp-attach@ttyUSB0, and the DKMS

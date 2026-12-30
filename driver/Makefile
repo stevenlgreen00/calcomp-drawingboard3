@@ -22,13 +22,16 @@ install: modules
 
 clean:
 	@if [ -d "$(KDIR)" ]; then $(MAKE) -C $(KDIR) M=$(PWD) clean; fi
-	rm -f test/test_proto test/vectors.txt
+	rm -f test/test_proto test/vectors.txt test/vectors_21.txt
 
-test: test/test_proto test/vectors.txt
-	./test/test_proto test/vectors.txt
+test: test/test_proto test/vectors.txt test/vectors_21.txt
+	./test/test_proto test/vectors.txt test/vectors_21.txt
 
 test/test_proto: test/test_proto.c calcomp_proto.h
 	$(CC) -Wall -Wextra -Werror -O2 -I. -o $@ test/test_proto.c
+
+test/vectors_21.txt: test/make_vectors_21.py
+	python3 -I test/make_vectors_21.py ../captures/tool-id-20261230-024519.json > $@
 
 test/vectors.txt: test/make_vectors.py
 	python3 -I test/make_vectors.py ../captures > $@

@@ -109,7 +109,9 @@ light** is on in configuration mode.
 The tablet's serial cable carries the RS-232 lines plus a power-jack junction
 for the wall supply. A modern PC needs a **USB-to-RS-232 adapter**. This
 project was developed with a Prolific PL2303 adapter (USB ID `067b:2303`),
-which appears as `/dev/ttyUSB0`.
+which appears as `/dev/ttyUSB0`. It later started dropping off USB every hour
+or two (a clean disconnect with no errors, and gone until power-cycled), so an
+FTDI-based adapter (FT232R or FT231X) is the safer choice.
 
 - Linux's ModemManager probes new serial ports with AT commands, which can
   confuse the tablet. Tell it to ignore the adapter
@@ -218,9 +220,35 @@ buttons reports only one. The packet doesn't identify the tool until a button
 is pressed: a hovering pen and a hovering puck look the same.
 
 With pressure data on, B1's C4..C0 carry pressure (0–31) instead. With tilt
-data on, two bytes of X/Y tilt follow. Other binary formats (20 ATF, 21 Wacom,
-22, 26, 28, 30 Summagraphics, 31) and the ASCII formats are documented in
-*DrawingBoard III Commands*. They aren't used here.
+data on, two bytes of X/Y tilt follow. Other binary formats (20 ATF, 22, 26, 28, 30 Summagraphics, 31) and the ASCII formats are documented in
+*DrawingBoard III Commands*. They aren't used here, except format 21:
+
+## Format 21 (identifies the tool, with pressure)
+
+7 bytes, selected with `ESC%^21` and used with `ESC%VA1`. Only the first byte has
+bit 7 set.
+
+```
+       bit 7   6    5    4    3    2    1    0
+B1       1    PR   T2   T1    0  X16  X15  X14
+B2       0   X13  X12  X11  X10   X9   X8   X7
+B3       0    X6   X5   X4   X3   X2   X1   X0
+B4       0     0    0    0    0  Y16  Y15  Y14
+B5       0   Y13  Y12  Y11  Y10   Y9   Y8   Y7
+B6       0    Y6   Y5   Y4   Y3   Y2   Y1   Y0
+B7       0    P6   P5   P4   P3   P2   P1   P0     pressure pen
+B7       0     0   BD   C4   C3   C2   C1   C0     pen, puck
+```
+
+- **PR** = 1 means *in* proximity, the opposite of format 23.
+- **T2 T1**: `11` pressure pen, `10` pen, `00` puck. Correct even while the tool
+  hovers.
+- **P6..P0**: signed pressure, −32 (tip up) to 31. It replaces the pen's buttons.
+- **BD** = 1 while a button is down. The pen code is the same as in format 23, but
+  the puck code is the button number **plus one** (button 0 = `00001`).
+
+Measured on firmware 70171A with `tools/tool_id_test.py`. Of the puck's buttons
+only 0 was pressed there; the others follow the reference.
 
 **Corrections to other sources:** a widely copied protocol write-up has the
 format 23 packet layout wrong. The old X.Org `xf86-input-calcomp` driver gets

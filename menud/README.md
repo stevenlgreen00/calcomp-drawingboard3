@@ -13,12 +13,13 @@ into macro buttons:
   stays still.
 
 How it works: the daemon grabs the driver's evdev device (`EVIOCGRAB`), so the
-desktop no longer sees it, and creates two uinput devices:
+desktop no longer sees it, and creates uinput devices:
 
 | device | what it is |
 |---|---|
 | `CalComp DrawingBoard III (mapped)` | absolute mouse: ABS_X/Y 0–17999/0–11999, the driver's buttons (LEFT/RIGHT/MIDDLE/SIDE/EXTRA/FORWARD/BACK/TASK, BTN_0–7). No BTN_TOOL_*/TOUCH/STYLUS, so udev calls it `ID_INPUT_MOUSE`, not a tablet. Its size is the drawing area's size. |
 | `CalComp DrawingBoard III (menu keys)` | keyboard used for `keys` actions |
+| `CalComp DrawingBoard III Pressure Pen (mapped)` | pen tablet with pressure, created once the driver has a pressure pen device. Same drawing area. This is the one to choose in KDE's Drawing Tablet page or GIMP; the one without `(mapped)` is grabbed and silent. |
 
 The daemon uses only the Python standard library (3.11+; no python3-evdev). It
 runs as you, not root, so commands start in your desktop session.
@@ -31,6 +32,8 @@ Behaviour details:
   even if the tool then moves into the drawing area.
 - A menu triggers on the press. A second press on the same menu within
   `debounce_ms` (250 ms) is ignored, because the pen's tip can bounce.
+- The pressure pen works the same way. Outside the drawing area it counts as out of
+  range, and a tip press on a menu acts as the left button.
 - If the tablet disappears (replug, driver reattach), the daemon releases any
   held buttons and waits for the tablet to come back. The virtual devices stay.
 
@@ -306,7 +309,8 @@ it with test device names (which the udev rule hides from libinput, so no
 synthetic click or key reaches your desktop), and checks with `evtest` that
 the drawing area maps to 0–17999 / 0–11999, a click passes through, a menu
 square sends shift+F13, another runs a command, and presses in dead space or
-on a faulty strip produce nothing.
+on a faulty strip produce nothing. A fake pressure pen checks that pressure passes
+through.
 
 ## Files
 

@@ -2,11 +2,11 @@
 /*
  * Copyright (C) 2026 Steven Green
  *
- * CalComp DrawingBoard III binary protocol (output format 23, the tablet's
- * Default setup). Pure decoding, no kernel dependencies, so the same code can
+ * CalComp DrawingBoard III binary protocol: output formats 21 and 23 (the
+ * tablet's Default setup). Pure decoding, no kernel dependencies, so the same code can
  * be unit-tested in userspace against captured packets (see test/).
  *
- * Layout of the 6-byte packet (GTCO "DrawingBoard III Commands", format 23,
+ * Layout of the 6-byte format 23 packet (GTCO "DrawingBoard III Commands", format 23,
  * confirmed on a model 34180, see NOTES.md):
  *
  *   B1: 1 | C4 | C3 C2 C1 C0 | X15 X14   cursor code C4..C0:
@@ -21,11 +21,22 @@
  * Only the first byte has bit 7 set, which is how packets are framed. PR is
  * only ever set if "send data out of proximity" is on, which it isn't in the
  * Default setup: the tablet simply stops sending when the tool leaves.
+ *
+ * Format 21, 7 bytes, with pressure reporting on (ESC%VA1). Unlike format 23 it
+ * says which tool it is, even while hovering:
+ *
+ *   B1: 1 | PR | T2 T1 0 | X16 X15 X14   PR = 1: IN proximity (opposite of 23)
+ *                                        T2 T1 = 00 puck, 10 pen, 11 pressure pen
+ *   B2-B6: X13..X7, X6..X0, Y16..Y14, Y13..Y7, Y6..Y0
+ *   B7: puck, pen:     0 | 0 | BD | C4..C0   BD = button down; pen code as in 23,
+ *                                            puck code = button number + 1
+ *       pressure pen:  0 | P6..P0            signed, -32 (tip up) to 31
  */
 #ifndef _CALCOMP_PROTO_H
 #define _CALCOMP_PROTO_H
 
 #define CALCOMP_PACKET_LEN	6
+#define CALCOMP_PACKET_LEN_21	7
 #define CALCOMP_SYNC		0x80
 #define CALCOMP_PUCK_BUTTONS	16
 
@@ -33,10 +44,16 @@
 #define CALCOMP_PEN_LOWER	0x02
 #define CALCOMP_PEN_UPPER	0x04
 
+#define CALCOMP_PRESSURE_MAX	63	/* pressure is reported as 0 (tip up) to 63 */
+#define CALCOMP_PRESSURE_TIP	2	/* from here on the tip counts as down */
+#define CALCOMP_PRESSURE_OUT	1023	/* range after calcomp_scale_pressure() */
+#define CALCOMP_PRESSURE_FLOOR	56	/* lightest touch; libinput ignores less than 5% */
+
 enum calcomp_tool {
-	CALCOMP_TOOL_UNKNOWN,	/* no button down: pen and puck look the same */
+	CALCOMP_TOOL_UNKNOWN,	/* format 23, no button down: pen and puck look the same */
 	CALCOMP_TOOL_PEN,
 	CALCOMP_TOOL_PUCK,
+	CALCOMP_TOOL_PRESSURE_PEN,
 };
 
 struct calcomp_packet {
@@ -44,6 +61,8 @@ struct calcomp_packet {
 	enum calcomp_tool tool;
 	unsigned int pen_buttons;	/* CALCOMP_PEN_* bitmask */
 	int puck_button;		/* 0-15, or -1 if none */
+	int pressure;			/* 0-CALCOMP_PRESSURE_MAX, pressure pen only */
+	int in_prox;			/* 0 if the packet says the tool has left */
 };
 
 static inline void calcomp_decode_packet(const u8 *p, struct calcomp_packet *r)
@@ -52,6 +71,8 @@ static inline void calcomp_decode_packet(const u8 *p, struct calcomp_packet *r)
 	r->y = ((p[3] & 0x07) << 14) | (p[4] << 7) | p[5];
 	r->pen_buttons = 0;
 	r->puck_button = -1;
+	r->pressure = 0;
+	r->in_prox = !(p[3] & 0x20);
 
 	if (p[0] & 0x40) {
 		r->tool = CALCOMP_TOOL_PUCK;
@@ -62,6 +83,67 @@ static inline void calcomp_decode_packet(const u8 *p, struct calcomp_packet *r)
 	} else {
 		r->tool = CALCOMP_TOOL_UNKNOWN;
 	}
+}
+
+static inline void calcomp_decode_packet_21(const u8 *p, struct calcomp_packet *r)
+{
+	int v = p[6] & 0x7f;
+
+	r->x = ((p[0] & 0x07) << 14) | (p[1] << 7) | p[2];
+	r->y = ((p[3] & 0x07) << 14) | (p[4] << 7) | p[5];
+	r->pen_buttons = 0;
+	r->puck_button = -1;
+	r->pressure = 0;
+	r->in_prox = !!(p[0] & 0x40);
+
+	if (!(p[0] & 0x20)) {
+		r->tool = CALCOMP_TOOL_PUCK;
+		if ((v & 0x20) && (v & 0x1f) >= 1 && (v & 0x1f) <= CALCOMP_PUCK_BUTTONS)
+			r->puck_button = (v & 0x1f) - 1;
+	} else if (!(p[0] & 0x10)) {
+		r->tool = CALCOMP_TOOL_PEN;
+		if (v & 0x20)
+			r->pen_buttons = v & 0x07;
+	} else {
+		r->tool = CALCOMP_TOOL_PRESSURE_PEN;
+		if (v & 0x40)
+			v -= 0x80;
+		v += 32;
+		if (v < CALCOMP_PRESSURE_TIP)
+			v = 0;
+		if (v > CALCOMP_PRESSURE_MAX)
+			v = CALCOMP_PRESSURE_MAX;
+		r->pressure = v;
+		if (v)
+			r->pen_buttons = CALCOMP_PEN_TIP;
+	}
+}
+
+/*
+ * Pressure (0-CALCOMP_PRESSURE_MAX) to the reported range, 0-CALCOMP_PRESSURE_OUT.
+ * curve 0 is linear, up to 100 (square) makes light touches lighter, down to
+ * -100 makes them stronger. Any touch gives at least CALCOMP_PRESSURE_FLOOR.
+ */
+static inline int calcomp_scale_pressure(int v, int curve)
+{
+	const int max = CALCOMP_PRESSURE_MAX;
+	const int range = CALCOMP_PRESSURE_OUT - CALCOMP_PRESSURE_FLOOR;
+	int linear, bent;
+
+	if (v <= 0)
+		return 0;
+	if (v > max)
+		v = max;
+	if (curve > 100)
+		curve = 100;
+	if (curve < -100)
+		curve = -100;
+	linear = v * max;
+	bent = curve >= 0 ? v * v : max * max - (max - v) * (max - v);
+	if (curve < 0)
+		curve = -curve;
+	v = linear * 100 + (bent - linear) * curve;	/* 0 to max * max * 100 */
+	return CALCOMP_PRESSURE_FLOOR + v / 100 * range / (max * max);
 }
 
 /*

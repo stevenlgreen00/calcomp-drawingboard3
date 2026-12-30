@@ -9,10 +9,12 @@
  * into the serport line discipline and tags it as SERIO_RS232 with protocol
  * SERIO_CALCOMP. This driver then binds to that serio port, sets the tablet up
  * and reports an input device: by default an absolute-position mouse (like a
- * virtual machine's "USB tablet"), or with tablet_mode=1 a pen tablet.
+ * virtual machine's "USB tablet"), or with tablet_mode=1 a pen tablet. Next to
+ * the mouse, the pressure-sensitive pen gets a pen tablet device of its own;
+ * the tablet says which tool is in range, so it switches by itself.
  *
  * The tablet is reset to its Default setup (binary format 23, 9600 8N1, run
- * mode) on attach. Commands are from GTCO's "DrawingBoard III Commands"
+ * mode) on attach, then switched to format 21 for the pressure pen. Commands are from GTCO's "DrawingBoard III Commands"
  * reference (summarised in docs/TABLET.md); the protocol details are in
  * calcomp_proto.h and NOTES.md. In run mode the tablet streams continuously
  * while a tool is in range; proximity-out is detected by the stream stopping,
@@ -53,6 +55,13 @@
  */
 #define CALCOMP_SERIAL_PEN	1
 #define CALCOMP_SERIAL_PUCK	2
+#define CALCOMP_SERIAL_PRESSURE	3
+
+/*
+ * The same 50 ms limit applies to gaps in the stream, so while the pressure pen
+ * is in range its MSC_SERIAL is repeated in gaps longer than this.
+ */
+#define CALCOMP_KEEPALIVE_MS	20
 
 /* timer_container_of() replaced from_timer() in 6.16 */
 #ifndef timer_container_of
@@ -110,8 +119,8 @@ module_param(area_y1, uint, 0644);
 MODULE_PARM_DESC(area_y1, "Active area bottom edge in counts (default 0 = tablet height)");
 
 /*
- * Default: an absolute-position mouse. The tablet has no pressure or tilt, and
- * KDE handles real mouse buttons everywhere, whereas its tablet handling left
+ * Default: an absolute-position mouse. The click pen and the puck have no
+ * pressure or tilt, and KDE handles real mouse buttons everywhere, whereas its tablet handling left
  * window controls and app buttons ignoring left clicks however they were sent
  * (tip, BTN_LEFT tool button, KWin pen-button rebinding). No BTN_TOOL_*,
  * BTN_TOUCH or BTN_STYLUS* may be reported in this mode, or udev/libinput
@@ -121,6 +130,21 @@ static bool tablet_mode;
 module_param(tablet_mode, bool, 0444);
 MODULE_PARM_DESC(tablet_mode,
 		 "Report a pen tablet (tools, tip, pen buttons) instead of an absolute mouse (default N)");
+
+/*
+ * The pressure pen, in mouse mode: a second input device, a pen tablet with
+ * pressure. It can't share the mouse device, which must not have BTN_TOOL_*.
+ * Off = format 23: no pressure, and the pressure pen acts like the click pen.
+ */
+static bool pressure_pen = true;
+module_param(pressure_pen, bool, 0444);
+MODULE_PARM_DESC(pressure_pen,
+		 "Report the pressure pen as a separate pen tablet with pressure (default Y; not in tablet_mode)");
+
+static int pressure_curve;
+module_param(pressure_curve, int, 0644);
+MODULE_PARM_DESC(pressure_curve,
+		 "Pressure curve, -100 to 100: above 0 needs a firmer press, below 0 a lighter one (default 0 = linear)");
 
 /*
  * Puck buttons are labeled 0-9, A-F. 0 (the manual's "pick" button) and 3 are
@@ -227,16 +251,39 @@ static const char * const calcomp_stream_cmds[] = {
 	NULL
 };
 
+/*
+ * The same with format 21 and pressure on. Sent last too, so that the queries
+ * above always run in format 23, whose packet length the reply capture knows.
+ *
+ * 100 packets/s, not 125: at 125 the 7-byte packets nearly fill 9600 baud, and a
+ * PL2303 adapter, seeing no pause, holds the data back until its 64-byte buffer
+ * is full. Then updates come every 70 ms; at 100/s they come every 10 ms
+ * (tools/rate_test.py).
+ */
+static const char * const calcomp_stream_21_cmds[] = {
+	"\x1b%^21\r",		/* binary output format 21: identifies the tool */
+	"\x1b%VA1\r",		/* pressure on */
+	"\x1b%W100\r",		/* 100 packets/s */
+	"\x1b%X0\r",
+	"\x1b%Y0\r",
+	"\x1b%R\r",		/* run mode */
+	NULL
+};
+
 struct calcomp {
 	struct serio *serio;
 	struct input_dev *dev;
+	struct input_dev *pen;		/* the pressure pen's device, or NULL */
 	spinlock_t lock;		/* protects everything below */
 	struct timer_list prox_timer;
 
-	u8 pkt[CALCOMP_PACKET_LEN];
+	bool format_21;			/* streaming format 21, not 23 */
+	unsigned int pkt_len;
+	u8 pkt[CALCOMP_PACKET_LEN_21];
 	unsigned int idx;
 	bool ready;			/* input device registered */
 	bool in_prox;
+	unsigned long last_packet;	/* pressure pen: jiffies of its last packet */
 	enum calcomp_tool tool;		/* current or last identified tool */
 
 	/* reply capture during setup */
@@ -267,6 +314,7 @@ struct calcomp {
 	unsigned long resyncs;		/* packets cut short by a new sync byte */
 	unsigned long stray;		/* bytes outside any packet */
 	char phys[64];
+	char pen_phys[64];
 };
 
 static int calcomp_tool_serial(enum calcomp_tool tool)
@@ -296,6 +344,16 @@ static void calcomp_prox_out(struct calcomp *cc)
 {
 	struct input_dev *dev = cc->dev;
 	int i;
+
+	if (cc->pen && cc->tool == CALCOMP_TOOL_PRESSURE_PEN) {
+		input_report_abs(cc->pen, ABS_PRESSURE, 0);
+		input_report_key(cc->pen, BTN_TOUCH, 0);
+		input_report_key(cc->pen, BTN_TOOL_PEN, 0);
+		input_event(cc->pen, EV_MSC, MSC_SERIAL, CALCOMP_SERIAL_PRESSURE);
+		input_sync(cc->pen);
+		cc->in_prox = false;
+		return;
+	}
 
 	if (!tablet_mode) {
 		/* a mouse has no proximity: just release everything */
@@ -373,6 +431,38 @@ static void calcomp_report_tip(struct calcomp *cc, bool pressed, int x, int y)
 	input_report_key(dev, BTN_TOUCH, cc->tip == TIP_DOWN);
 }
 
+/* Tablet origin is bottom-left; input devices use top-left. */
+static void calcomp_report_position(struct calcomp *cc, struct input_dev *dev,
+				    const struct calcomp_packet *p)
+{
+	input_report_abs(dev, ABS_X,
+			 calcomp_map_axis(clamp(p->x, 0, cc->max_x - 1), cc->max_x,
+					  READ_ONCE(area_x0), READ_ONCE(area_x1)));
+	input_report_abs(dev, ABS_Y,
+			 calcomp_map_axis(cc->max_y - 1 - clamp(p->y, 0, cc->max_y - 1), cc->max_y,
+					  READ_ONCE(area_y0), READ_ONCE(area_y1)));
+}
+
+/*
+ * A packet from the pressure pen, on its own device. Called with cc->lock held.
+ * Unlike the others it isn't held back after a dropout with the tip down: the
+ * stroke just goes on.
+ */
+static void calcomp_process_pressure_pen(struct calcomp *cc, const struct calcomp_packet *p)
+{
+	struct input_dev *pen = cc->pen;
+
+	cc->held = false;
+	cc->suppress = false;
+	calcomp_report_position(cc, pen, p);
+	input_report_key(pen, BTN_TOOL_PEN, 1);
+	input_report_abs(pen, ABS_PRESSURE,
+			 calcomp_scale_pressure(p->pressure, READ_ONCE(pressure_curve)));
+	input_report_key(pen, BTN_TOUCH, p->pressure > 0);
+	input_event(pen, EV_MSC, MSC_SERIAL, CALCOMP_SERIAL_PRESSURE);
+	input_sync(pen);
+}
+
 /* Called with cc->lock held, for each complete packet once the device is registered. */
 static void calcomp_process_packet(struct calcomp *cc)
 {
@@ -382,7 +472,26 @@ static void calcomp_process_packet(struct calcomp *cc)
 	int i, pressed_code;
 	bool tip;
 
-	calcomp_decode_packet(cc->pkt, &p);
+	if (cc->format_21) {
+		calcomp_decode_packet_21(cc->pkt, &p);
+		if (!p.in_prox) {
+			if (cc->in_prox)
+				calcomp_prox_out(cc);
+			return;
+		}
+		if (cc->pen && p.tool == CALCOMP_TOOL_PRESSURE_PEN) {
+			if (cc->in_prox && cc->tool != p.tool)
+				calcomp_prox_out(cc);
+			cc->tool = p.tool;
+			cc->in_prox = true;
+			calcomp_process_pressure_pen(cc, &p);
+			cc->last_packet = jiffies;
+			mod_timer(&cc->prox_timer, jiffies + msecs_to_jiffies(CALCOMP_KEEPALIVE_MS));
+			return;
+		}
+	} else {
+		calcomp_decode_packet(cc->pkt, &p);
+	}
 
 	cc->held = p.pen_buttons || p.puck_button >= 0;
 	if (cc->suppress) {
@@ -396,8 +505,8 @@ static void calcomp_process_packet(struct calcomp *cc)
 	}
 
 	/*
-	 * A tool is only identified while one of its buttons is down; until
-	 * then assume the last one seen. If that guess turns out wrong, take
+	 * In format 23 a tool is only identified while one of its buttons is
+	 * down; until then assume the last one seen. If that guess turns out wrong, take
 	 * the old tool out of proximity first so userspace sees a clean switch.
 	 */
 	tool = p.tool == CALCOMP_TOOL_UNKNOWN ? cc->tool : p.tool;
@@ -406,13 +515,7 @@ static void calcomp_process_packet(struct calcomp *cc)
 	cc->tool = tool;
 	cc->in_prox = true;
 
-	/* Tablet origin is bottom-left; input devices use top-left. */
-	input_report_abs(dev, ABS_X,
-			 calcomp_map_axis(clamp(p.x, 0, cc->max_x - 1), cc->max_x,
-					  READ_ONCE(area_x0), READ_ONCE(area_x1)));
-	input_report_abs(dev, ABS_Y,
-			 calcomp_map_axis(cc->max_y - 1 - clamp(p.y, 0, cc->max_y - 1), cc->max_y,
-					  READ_ONCE(area_y0), READ_ONCE(area_y1)));
+	calcomp_report_position(cc, dev, &p);
 
 	if (!tablet_mode) {
 		if (tool == CALCOMP_TOOL_PUCK) {
@@ -465,7 +568,12 @@ static void calcomp_prox_timer(struct timer_list *t)
 	unsigned long flags;
 
 	spin_lock_irqsave(&cc->lock, flags);
-	if (cc->ready && cc->in_prox) {
+	if (cc->ready && cc->in_prox && cc->pen && cc->tool == CALCOMP_TOOL_PRESSURE_PEN &&
+	    time_before(jiffies, cc->last_packet + msecs_to_jiffies(prox_timeout_ms))) {
+		input_event(cc->pen, EV_MSC, MSC_SERIAL, CALCOMP_SERIAL_PRESSURE);
+		input_sync(cc->pen);
+		mod_timer(&cc->prox_timer, jiffies + msecs_to_jiffies(CALCOMP_KEEPALIVE_MS));
+	} else if (cc->ready && cc->in_prox) {
 		calcomp_prox_out(cc);
 		cc->suppress = cc->held;
 	}
@@ -528,7 +636,7 @@ static irqreturn_t calcomp_interrupt(struct serio *serio, unsigned char data,
 	}
 
 	cc->pkt[cc->idx++] = data;
-	if (cc->idx == CALCOMP_PACKET_LEN) {
+	if (cc->idx == cc->pkt_len) {
 		cc->idx = 0;
 		if (cc->ready)
 			calcomp_process_packet(cc);
@@ -698,8 +806,47 @@ static void calcomp_setup_tablet(struct calcomp *cc)
 		}
 	}
 
-	if (calcomp_send_list(cc, calcomp_stream_cmds))
+	if (calcomp_send_list(cc, cc->format_21 ? calcomp_stream_21_cmds : calcomp_stream_cmds))
 		dev_warn(dev, "failed to send stream commands\n");
+}
+
+/* The pressure pen's device. Without it that pen acts as a click pen. */
+static void calcomp_register_pen(struct calcomp *cc)
+{
+	struct input_dev *pen = input_allocate_device();
+	int err = -ENOMEM;
+
+	if (!pen)
+		goto fail;
+
+	snprintf(cc->pen_phys, sizeof(cc->pen_phys), "%s/input1", cc->serio->phys);
+	pen->name = "CalComp DrawingBoard III Pressure Pen";
+	pen->phys = cc->pen_phys;
+	pen->id.bustype = BUS_RS232;
+	pen->id.vendor = 0;
+	pen->id.product = SERIO_CALCOMP;
+	pen->id.version = 0x0101;
+	pen->dev.parent = &cc->serio->dev;
+
+	__set_bit(INPUT_PROP_POINTER, pen->propbit);
+	input_set_capability(pen, EV_KEY, BTN_TOOL_PEN);
+	input_set_capability(pen, EV_KEY, BTN_TOUCH);
+	input_set_capability(pen, EV_MSC, MSC_SERIAL);
+	input_set_abs_params(pen, ABS_X, 0, cc->max_x - 1, 0, 0);
+	input_set_abs_params(pen, ABS_Y, 0, cc->max_y - 1, 0, 0);
+	input_set_abs_params(pen, ABS_PRESSURE, 0, CALCOMP_PRESSURE_OUT, 0, 0);
+	input_abs_set_res(pen, ABS_X, CALCOMP_RES_PER_MM);
+	input_abs_set_res(pen, ABS_Y, CALCOMP_RES_PER_MM);
+
+	err = input_register_device(pen);
+	if (err)
+		goto fail;
+	cc->pen = pen;
+	return;
+
+fail:
+	input_free_device(pen);
+	dev_warn(&cc->serio->dev, "no pressure pen device (%d)\n", err);
 }
 
 static int calcomp_connect(struct serio *serio, struct serio_driver *drv)
@@ -719,6 +866,9 @@ static int calcomp_connect(struct serio *serio, struct serio_driver *drv)
 	cc->serio = serio;
 	cc->dev = input;
 	cc->tool = CALCOMP_TOOL_PEN;
+	/* without the setup commands the tablet is in its Default format, 23 */
+	cc->format_21 = pressure_pen && !tablet_mode && send_init;
+	cc->pkt_len = cc->format_21 ? CALCOMP_PACKET_LEN_21 : CALCOMP_PACKET_LEN;
 	spin_lock_init(&cc->lock);
 	init_completion(&cc->reply_done);
 	timer_setup(&cc->prox_timer, calcomp_prox_timer, 0);
@@ -782,7 +932,11 @@ static int calcomp_connect(struct serio *serio, struct serio_driver *drv)
 	if (err)
 		goto fail_close;
 
+	if (cc->format_21)
+		calcomp_register_pen(cc);
+
 	spin_lock_irqsave(&cc->lock, flags);
+	cc->idx = 0;
 	cc->ready = true;
 	spin_unlock_irqrestore(&cc->lock, flags);
 
@@ -811,6 +965,8 @@ static void calcomp_disconnect(struct serio *serio)
 
 	dev_dbg(&serio->dev, "%lu resyncs, %lu stray bytes\n", cc->resyncs, cc->stray);
 
+	if (cc->pen)
+		input_unregister_device(cc->pen);
 	input_unregister_device(cc->dev);
 	serio_set_drvdata(serio, NULL);
 	kfree(cc);

@@ -13,9 +13,10 @@ For what the tablet is and how it talks, see [TABLET.md](TABLET.md).
   cable (the one with the power-jack junction).
 - **A pointing tool:** a pen and/or a 4- or 16-button puck, with fresh batteries
   if cordless (pen: two 393 cells; puck: two AAA).
-- **A USB-to-RS-232 adapter.** This project used a Prolific PL2303 (`067b:2303`).
-  Others should work, but the udev rule in `packaging/` matches the PL2303's
-  ID, so edit it for a different adapter.
+- **A USB-to-RS-232 adapter.** An FTDI-based one (FT232R, `0403:6001`, or
+  FT231X, `0403:6015`) is recommended. This project started on a Prolific PL2303
+  (`067b:2303`), which kept locking up and dropping off USB. The udev rule in
+  `packaging/` recognises all three; for another chip, add its USB ID.
 - **Linux** with kernel headers and build tools. Tested on Debian 13, kernel
   7.2, KDE Plasma 6.3 on Wayland, libinput 1.28. Nothing here is
   KDE-specific, except the notes on KDE's tablet settings.
@@ -112,8 +113,9 @@ Pick "CalComp DrawingBoard III" to see the raw events. The full parameter list
 **Why a mouse and not a tablet:** by default the driver reports an absolute
 mouse, like a virtual machine's "USB tablet". Under KDE, a pen tablet's clicks
 were ignored by window controls and many buttons; a mouse's clicks work
-everywhere, including drawing in GIMP. This tablet has no pressure or tilt, so
-nothing is lost. `tablet_mode=1` gives a real pen tablet if you want to
+everywhere, including drawing in GIMP. The click pen and puck have no pressure or tilt, so
+nothing is lost. The pressure pen is recognised by itself and gets its own pen
+tablet device, with pressure. `tablet_mode=1` gives a real pen tablet if you want to
 experiment.
 
 Uninstall: `sudo packaging/uninstall.sh`.

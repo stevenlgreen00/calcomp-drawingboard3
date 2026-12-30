@@ -66,11 +66,16 @@ y1 = 10250
     src_node = src.devnode()
     wait_for(lambda: os.access(src_node, os.R_OK), what=f"read access to {src_node} "
              "(is 71-calcomp-menud.rules installed?)")
-    print(f"fake tablet: {src_node}")
+    pen = m.UInput("CalComp DrawingBoard III test pen", (m.BTN_TOOL_PEN, m.BTN_TOUCH),
+                   {m.ABS_X: (0, 17999, 39), m.ABS_Y: (0, 11999, 39),
+                    m.ABS_PRESSURE: (0, 1023, 0)}, product=0xce, msc=(m.MSC_SERIAL,))
+    pen_node = pen.devnode()
+    wait_for(lambda: os.access(pen_node, os.R_OK), what=f"read access to {pen_node}")
+    print(f"fake tablet: {src_node}, pressure pen: {pen_node}")
 
     log = open(os.path.join(tmp, "daemon.log"), "w+")
     d = subprocess.Popen([sys.executable, DAEMON, "-c", cfg, "run", "--device", src_node,
-                          "--test-names"], stderr=log)
+                          "--pen-device", pen_node, "--test-names"], stderr=log)
     procs = []
     try:
         def devices():
@@ -80,11 +85,15 @@ y1 = 10250
         mouse_node, kbd_node = wait_for(devices, what="the daemon's devices")
         wait_for(lambda: os.access(mouse_node, os.R_OK) and os.access(kbd_node, os.R_OK),
                  what="read access to the virtual devices")
-        wait_for(lambda: "grabbed" in open(log.name).read(), what="the grab")
-        print(f"mapped: {mouse_node}, keys: {kbd_node}")
+        wait_for(lambda: f"grabbed {src_node}" in open(log.name).read(), what="the grab")
+        wait_for(lambda: f"grabbed {pen_node}" in open(log.name).read(), what="the pen's grab")
+        log.seek(0)
+        penout_node = re.search(r"virtual pen: (\S+)", log.read())[1]
+        wait_for(lambda: os.access(penout_node, os.R_OK), what="read access to the virtual pen")
+        print(f"mapped: {mouse_node}, keys: {kbd_node}, pen: {penout_node}")
 
         outs = {}
-        for name, node in (("mouse", mouse_node), ("kbd", kbd_node)):
+        for name, node in (("mouse", mouse_node), ("kbd", kbd_node), ("pen", penout_node)):
             path = os.path.join(tmp, f"evtest-{name}.log")
             procs.append(subprocess.Popen(["stdbuf", "-oL", "evtest", node], stdout=open(path, "w"),
                                           stderr=subprocess.STDOUT))
@@ -123,6 +132,23 @@ y1 = 10250
         move(9000, 700, middle=0)
         move(9000, 3850)                    # back in the drawing area
         wait_for(lambda: os.path.exists(fired), what="the command")
+
+        def pen_at(x, y, pressure=0, near=1):
+            pen.emit(m.EV_ABS, m.ABS_X, x)
+            pen.emit(m.EV_ABS, m.ABS_Y, y)
+            pen.emit(m.EV_KEY, m.BTN_TOOL_PEN, near)
+            pen.emit(m.EV_ABS, m.ABS_PRESSURE, pressure)
+            pen.emit(m.EV_KEY, m.BTN_TOUCH, int(pressure > 0))
+            pen.emit(m.EV_MSC, m.MSC_SERIAL, 3)
+            pen.syn()
+            time.sleep(0.05)
+
+        pen_at(15799, 6699)                 # hover, then a stroke
+        pen_at(15799, 6699, 200)
+        pen_at(15799, 6699, 900)
+        pen_at(15799, 6699)
+        pen_at(9000, 11500)                 # dead space: the pen leaves
+        pen_at(9000, 11500, near=0)
         time.sleep(0.3)
     finally:
         for p in procs:
@@ -130,6 +156,7 @@ y1 = 10250
         d.terminate()
         d.wait(5)
         src.close()
+        pen.close()
 
     mouse = open(outs["mouse"]).read()
     kbd = open(outs["kbd"]).read()
@@ -150,6 +177,14 @@ y1 = 10250
     if kev != [("KEY_LEFTSHIFT", "1"), ("KEY_F13", "1"), ("KEY_F13", "0"),
                ("KEY_LEFTSHIFT", "0")]:
         print("FAIL: keyboard")
+        ok = False
+    pev = re.findall(r"code \d+ \((ABS_\w+|BTN_\w+)\), value (-?\d+)",
+                     open(outs["pen"]).read().split("Testing ...")[1])
+    print("pen events:", pev)
+    if pev != [("ABS_X", "17999"), ("ABS_Y", "11999"), ("BTN_TOOL_PEN", "1"),
+               ("ABS_PRESSURE", "200"), ("BTN_TOUCH", "1"), ("ABS_PRESSURE", "900"),
+               ("ABS_PRESSURE", "0"), ("BTN_TOUCH", "0"), ("BTN_TOOL_PEN", "0")]:
+        print("FAIL: pressure pen")
         ok = False
     if open(fired).read().strip() != "fired":
         print("FAIL: command")

@@ -80,6 +80,10 @@ Pick "CalComp DrawingBoard III" and use the tools. In the default mouse mode:
 | Puck button 0 / 1 / 3 | `BTN_LEFT` / `BTN_MIDDLE` / `BTN_RIGHT` (others: table below) |
 | Tool lifted away | any held buttons released about 150 ms later; the pointer stays put |
 
+The **pressure pen** (black ring) has its own device, "CalComp DrawingBoard III
+Pressure Pen": `BTN_TOOL_PEN` while it's in range, `BTN_TOUCH` and
+`ABS_PRESSURE` (0–1023) when the tip is pressed.
+
 With `tablet_mode=1` you get `BTN_TOOL_PEN`, `BTN_TOUCH`, `BTN_STYLUS`/`STYLUS2`
 and `MSC_SERIAL` (1 = pen, 2 = puck) instead (see "Tablet mode" below).
 
@@ -109,7 +113,8 @@ This sets up:
   `install.sh --no-dkms` and re-run it after every kernel update.
 - **`/usr/local/sbin/calcomp-attach`**, the attach helper.
 - **`calcomp-attach@.service`**: a udev rule starts `calcomp-attach@ttyUSB0`
-  whenever the PL2303 adapter appears, at boot or on hot-plug, and systemd stops
+  whenever a supported USB-serial adapter appears (PL2303, FTDI FT232R or
+  FT231X), at boot or on hot-plug, and systemd stops
   it when the adapter is unplugged. The same rule stops ModemManager from
   probing the port.
 - **`serport`** loads at boot (`/etc/modules-load.d/`).
@@ -135,15 +140,24 @@ options calcomp_drv prox_timeout_ms=200
 
 To remove everything: `sudo ../packaging/uninstall.sh`.
 
-The udev rule matches **any** PL2303 adapter, because the adapter has no
-serial number. If you use other PL2303 devices, restrict the rule to a USB
-port as described in `packaging/99-calcomp-drawingboard.rules`.
+The udev rule matches **any** adapter with one of those chips. If you use
+other devices with the same chip (FTDI chips are common), pin the rule to the
+tablet's adapter: by serial number for FTDI, by USB port for PL2303. Both are
+described in `packaging/99-calcomp-drawingboard.rules`.
+
+**A PL2303 adapter that drops off USB** after an hour or two, with a clean
+`USB disconnect` and no errors in `journalctl -k`, and that doesn't come back
+until it's replugged, is a known failure of cheap (often clone) PL2303 chips.
+Software can't revive it, because ordinary ports can't cut its power. Use an FTDI
+adapter instead.
 
 ## Module parameters
 
 | Parameter | Default | Meaning |
 |---|---|---|
 | `tablet_mode` | N | N: absolute mouse. Y: pen tablet (see "Tablet mode") |
+| `pressure_pen` | Y | Report the pressure pen as a separate pen tablet (see "Pressure pen"). N: it acts like the click pen, without pressure. No effect in tablet mode or with `send_init=N` |
+| `pressure_curve` | 0 | −100 to 100. Above 0, light touches count less (press harder for the same line); below 0, they count more. Live-changeable |
 | `prox_timeout_ms` | 150 | Treat the tool as gone after this long without a packet (releases buttons; in tablet mode, proximity out). Live-changeable |
 | `puck_keys` | see below | 16 comma-separated key codes for puck buttons 0–F. Leave unset (or 0) for the mode's default |
 | `area_x0`, `area_y0`, `area_x1`, `area_y1` | whole tablet | **Active area**: the rectangle (in counts, origin top-left) that maps onto the whole screen; positions outside it stick to its edge. `x1`/`y1` = 0 means the far edge. Live-changeable |
@@ -232,19 +246,19 @@ The details are in `../NOTES.md`.
   window controls and app buttons ignoring left clicks, however they were sent
   (tip, a `BTN_LEFT` tool button, or KDE's pen-button rebinding). With real mouse
   buttons everything works: clicks, double-clicks, menus, dragging, and drawing
-  in GIMP with the left button held. The tablet has no pressure or tilt, so
-  little is lost. KDE's Drawing Tablet page doesn't list it in this mode.
+  in GIMP with the left button held. The click pen and the puck have no pressure
+  or tilt, so little is lost. KDE's Drawing Tablet page doesn't list it in this mode.
 - **The setup commands** come from GTCO's command reference
   (summarised in `docs/TABLET.md`). On attach the driver first sends XON and
   `ESC%VR1` (recall the Default setup), because the tablet obeys single-byte
   commands at any time, and line noise from plugging the adapter in can leave it
   stopped or misconfigured. Then it sets format 23 and 1000 lpi, runs the ID and
-  size queries in incremental run mode (quiet while a tool rests), and finishes
-  with plain run mode (`ESC%R`), which streams continuously while a tool is in
+  size queries in incremental run mode (quiet while a tool rests), switches to
+  format 21 with pressure at 100 packets/s (unless `pressure_pen=0`), and finishes with plain run mode (`ESC%R`), which streams continuously while a tool is in
   range.
-- **Tool gone:** the protocol has no proximity bit, so the tablet just stops
+- **Tool gone:** out-of-proximity reports are off, so the tablet just stops
   sending when the tool leaves. After `prox_timeout_ms` without packets the
-  driver releases any held buttons. The tablet sends every 8 ms, but USB-serial
+  driver releases any held buttons. The tablet sends every 8–10 ms, but USB-serial
   adapters deliver in bursts (gaps of 16–40 ms are normal, with occasional
   60–120 ms dropouts), so the default is 150 ms. If strokes break up, raise it
   (`tools/gaps.py` measures the gaps).
@@ -253,7 +267,30 @@ The details are in `../NOTES.md`.
 - **Y is flipped:** the tablet's origin is bottom-left, and input devices use
   top-left.
 - Out of scope: the menu strip (it configures the tablet itself), ASCII and
-  other output formats, and pressure or tilt pens.
+  other output formats, and tilt pens.
+
+### Pressure pen
+
+In output format 21 the tablet says which tool is in range, even while it
+hovers: pressure pen, ordinary pen, or puck. The driver uses that to switch by
+itself. The ordinary pen and the puck drive the mouse device. The pressure pen
+drives a second device, a pen tablet with pressure. They have to be separate,
+because a device with pen events is no longer treated as a mouse.
+
+- The tablet sends 64 pressure steps, and this pen reaches the top ones with a
+  fairly light press. If lines get thick too fast, try a positive curve while
+  drawing: `echo 50 | sudo tee /sys/module/calcomp_drv/parameters/pressure_curve`.
+- In GIMP, choose a brush dynamic that uses pressure, such as "Pressure Size", and
+  check that the pen is enabled under Edit → Input Devices.
+- The tablet runs at 100 packets/s in format 21. At the usual 125 the longer packets
+  nearly fill the 9600 baud line, and a PL2303 adapter then delivers them in lumps
+  every 70 ms. `tools/rate_test.py` measures this for your adapter.
+- libinput takes 50 ms without events for the pen leaving, so the driver repeats
+  `MSC_SERIAL` during gaps, until `prox_timeout_ms`.
+- Format 21 has pressure in place of the button byte, so the pressure pen's side
+  buttons aren't reported.
+- KDE limits pen tablets: tip taps may not click window controls and some
+  buttons. Use the click pen or the puck for those, or `pressure_pen=0`.
 
 ### Tablet mode (`tablet_mode=1`)
 
@@ -282,6 +319,9 @@ and a pen's `BTN_RIGHT`/`BTN_MIDDLE` are ignored. Details:
 
 ## Troubleshooting
 
+- **Fast strokes break up:** first replace the pen's batteries. A weak pen loses its
+  signal for 80-300 ms at a time; fresh cells took one from about half the time lost
+  to none. `tools/format_loss_test.py` measures it for the click pen.
 - **No events, and the tablet's power light blinks:** the tool isn't sensed.
   Press a button to wake it (tools sleep after 1–5 min), or replace the
   batteries (pen: two 393 silver-oxide cells; cordless puck: two AAA).
@@ -294,7 +334,8 @@ and a pen's `BTN_RIGHT`/`BTN_MIDDLE` are ignored. Details:
   re-attach.
 - **Garbage right after plugging the adapter in:** ModemManager may be
   probing the port. Re-attach, or tell ModemManager to ignore the adapter with
-  a udev rule (`ENV{ID_MM_DEVICE_IGNORE}="1"` for 067b:2303).
+  a udev rule (`ENV{ID_MM_DEVICE_IGNORE}="1"`; the packaged rule already
+  does this for the supported adapters).
 
 ## Files
 

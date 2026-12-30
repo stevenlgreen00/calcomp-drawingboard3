@@ -67,6 +67,7 @@ def main():
     ap.add_argument("--port", default="/dev/ttyUSB0")
     ap.add_argument("--seconds", type=float, default=15)
     ap.add_argument("--loops", action="store_true", help="draw loops without lifting the pen")
+    ap.add_argument("--pen", choices=["pressure", "click"], help="test only this pen")
     args = ap.parse_args()
     what = "write quickly"
     if args.loops:
@@ -78,7 +79,7 @@ def main():
     print("Setting up the tablet...")
     setup(fd, 21, 100)
     log = {}
-    for name, want in TOOLS:
+    for name, want in [t for t in TOOLS if not args.pen or t[0].startswith(args.pen)]:
         input(f"\nTake the {name}. Press Enter, then {what} for {args.seconds:g} s "
               "in the drawing area...")
         termios.tcflush(fd, termios.TCIFLUSH)

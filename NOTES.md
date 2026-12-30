@@ -491,8 +491,12 @@ Every packet of every recording was consistent, hovering and pressed:
   80 ms, no tip lifts and the tip down 100 %, at 349-370 mm/s. So the pauses were a
   weak battery, and format 21 is not worse: its longest gap was 31 ms, against 70 ms
   in format 23. No driver change needed. **Pauses in fast strokes = check the pen's
-  batteries first.** The pressure pen's pauses probably have the same cause (not
-  tested with fresh cells yet).
+  batteries first.** The pressure pen too: with fresh
+  cells, 15 s of fast loops and 14 s of fast drawing had no pauses over 35 ms with
+  the tip down (captures/strokes-20261230-033726.json, -033800.json; before: 7 and 10).
+  In GIMP (captures/libinput-pressure3.log) 17 strokes all ended on lifting, light
+  ones stayed at 8-32 % pressure, 58 levels in all, 17 % of samples at maximum. With
+  no pauses left, `prox_timeout_ms` can go back to 150.
 - **`prox_timeout_ms=250` on this machine (user's choice):** set live and in
   /etc/modprobe.d/calcomp-drawingboard.conf, both verified. Its effect on strokes in
   GIMP hasn't been confirmed yet. The driver's default stays 150, because the pauses

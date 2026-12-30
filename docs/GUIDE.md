@@ -16,8 +16,10 @@ For what the tablet is and how it talks, see [TABLET.md](TABLET.md).
   black ring, an ordinary click pen a light blue one.
 - **A USB-to-RS-232 adapter.** An FTDI-based one (FT232R, `0403:6001`, or
   FT231X, `0403:6015`) is recommended. This project started on a Prolific PL2303
-  (`067b:2303`), which kept locking up and dropping off USB. The udev rule in
-  `packaging/` recognises all three; for another chip, add its USB ID.
+  (`067b:2303`), which kept locking up and dropping off USB. **No FTDI adapter has
+  been tried with this tablet yet;** the advice rests on their general reliability.
+  The udev rule in `packaging/` recognises all three; for another chip, add its USB
+  ID.
 - **Linux** with kernel headers and build tools. Tested on Debian 13, kernels
   7.2 to 7.3, KDE Plasma 6.3 on Wayland, libinput 1.28. Nothing here is
   KDE-specific, except the notes on KDE's tablet settings.

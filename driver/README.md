@@ -115,10 +115,10 @@ This sets up:
   `install.sh --no-dkms` and re-run it after every kernel update.
 - **`/usr/local/sbin/calcomp-attach`**, the attach helper.
 - **`calcomp-attach@.service`**: a udev rule starts `calcomp-attach@ttyUSB0`
-  whenever a supported USB-serial adapter appears (PL2303, FTDI FT232R or
-  FT231X), at boot or on hot-plug, and systemd stops
-  it when the adapter is unplugged. The same rule stops ModemManager from
-  probing the port.
+  whenever a supported USB-serial adapter appears (PL2303, or FTDI FT232R or
+  FT231X, which haven't been tried with this tablet yet), at boot or on hot-plug,
+  and systemd stops it when the adapter is unplugged. The same rule stops
+  ModemManager from probing the port.
 - **`serport`** loads at boot (`/etc/modules-load.d/`).
 
 Afterwards, check:
@@ -183,6 +183,9 @@ Default puck button mapping. Button 0 (the manual's "pick" button) and button
 |---|---|---|---|---|---|---|---|---|---|
 | Mouse mode | LEFT | MIDDLE | SIDE | RIGHT | EXTRA | FORWARD | BACK | TASK | BTN_0–BTN_7 |
 | Tablet mode | TOUCH | STYLUS | SIDE | STYLUS2 | EXTRA | FORWARD | BACK | TASK | BTN_0–BTN_7 |
+
+All 16 buttons were checked on a real tablet: in format 21 (the default) through the
+driver, and in format 23 (`pressure_pen=0`) with recorded packets.
 
 `BTN_SIDE` … `BTN_TASK` are the extra mouse buttons, often "back"/"forward"
 in browsers. `BTN_0`–`BTN_7` show up in `evtest` but most desktops ignore them.

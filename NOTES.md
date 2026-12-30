@@ -510,6 +510,10 @@ Every packet of every recording was consistent, hovering and pressed:
   packet is recognised as short, and no format 21 packet or lost byte is.
   **Verified on the tablet:** switched off and on while attached, it recovered on the
   first try (kernel log 04:18:45); the user confirmed it works.
+- **Puck buttons in format 21 (captures/puck-buttons-20261230.log):** the user pressed
+  0 to F in order, recorded from menud's mapped device. All 16 gave the right code
+  (LEFT, MIDDLE, SIDE, RIGHT, EXTRA, FORWARD, BACK, TASK, BTN_0-7), so the "number
+  plus one" coding holds for all of them.
 - **`prox_timeout_ms=250` on this machine (user's choice):** set live and in
   /etc/modprobe.d/calcomp-drawingboard.conf, both verified. Its effect on strokes in
   GIMP hasn't been confirmed yet. The driver's default stays 150, because the pauses

@@ -113,7 +113,8 @@ for the wall supply. A modern PC needs a **USB-to-RS-232 adapter**. This
 project was developed with a Prolific PL2303 adapter (USB ID `067b:2303`),
 which appears as `/dev/ttyUSB0`. It later started dropping off USB every hour
 or two (a clean disconnect with no errors, and gone until power-cycled), so an
-FTDI-based adapter (FT232R or FT231X) is the safer choice.
+FTDI-based adapter (FT232R or FT231X) should be the safer choice. None has been
+tried with this tablet yet.
 
 - Linux's ModemManager probes new serial ports with AT commands, which can
   confuse the tablet. Tell it to ignore the adapter
@@ -257,8 +258,8 @@ B7       0     0   BD   C4   C3   C2   C1   C0     pen, puck
 - **BD** = 1 while a button is down. The pen code is the same as in format 23, but
   the puck code is the button number **plus one** (button 0 = `00001`).
 
-Measured on firmware 70171A with `tools/tool_id_test.py`. Of the puck's buttons
-only 0 was pressed there; the others follow the reference. `driver/test` checks the
+Measured on firmware 70171A with `tools/tool_id_test.py`. That recording has only
+puck button 0; the other 15 were checked separately, through the driver. `driver/test` checks the
 decoder against 2935 recorded packets.
 
 ## Pressure

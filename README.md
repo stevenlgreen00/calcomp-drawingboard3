@@ -40,6 +40,9 @@ added in December 2026 and tested in GIMP. Other DrawingBoard III sizes should w
 driver asks the tablet for its size. The 4-button puck and the corded tools
 weren't available to test.
 
+Not confirmed yet: FTDI adapters. They're recommended and set up by the installer,
+but none has been tried with this tablet.
+
 Not supported: the tablet's own menu-strip macro keys, ASCII and other output
 formats, tilt pens, and the pressure pen's side buttons.
 

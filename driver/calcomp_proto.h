@@ -65,6 +65,49 @@ struct calcomp_packet {
 	int in_prox;			/* 0 if the packet says the tool has left */
 };
 
+/*
+ * Splits the byte stream into packets of `len` bytes, starting at a sync byte.
+ * short_run counts packets in a row that were exactly one format 23 packet long
+ * while format 21 is expected: the tablet was switched off and on, and is back in
+ * its Default format.
+ */
+struct calcomp_framer {
+	u8 pkt[CALCOMP_PACKET_LEN_21];
+	unsigned int len;
+	unsigned int idx;
+	unsigned int short_run;
+	unsigned long resyncs;		/* packets cut short by a new sync byte */
+	unsigned long stray;		/* bytes outside any packet */
+};
+
+/* Drop the packet being received. */
+static inline void calcomp_frame_drop(struct calcomp_framer *f)
+{
+	if (f->idx)
+		f->resyncs++;
+	f->idx = 0;
+}
+
+/* Returns 1 when `data` completes the packet in f->pkt. */
+static inline int calcomp_frame_byte(struct calcomp_framer *f, u8 data)
+{
+	if (data & CALCOMP_SYNC) {
+		if (f->idx == CALCOMP_PACKET_LEN && f->len == CALCOMP_PACKET_LEN_21)
+			f->short_run++;
+		calcomp_frame_drop(f);
+	} else if (!f->idx) {
+		f->stray++;
+		return 0;
+	}
+
+	f->pkt[f->idx++] = data;
+	if (f->idx < f->len)
+		return 0;
+	f->idx = 0;
+	f->short_run = 0;
+	return 1;
+}
+
 static inline void calcomp_decode_packet(const u8 *p, struct calcomp_packet *r)
 {
 	r->x = (((p[3] >> 3) & 0x03) << 16) | ((p[0] & 0x03) << 14) | (p[1] << 7) | p[2];

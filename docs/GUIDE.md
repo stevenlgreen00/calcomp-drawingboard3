@@ -12,13 +12,14 @@ For what the tablet is and how it talks, see [TABLET.md](TABLET.md).
 - **The tablet**, its power supply (12–17 V DC, centre negative) and its serial
   cable (the one with the power-jack junction).
 - **A pointing tool:** a pen and/or a 4- or 16-button puck, with fresh batteries
-  if cordless (pen: two 393 cells; puck: two AAA).
+  if cordless (pen: two 393 cells; puck: two AAA). A pressure-sensitive pen has a
+  black ring, an ordinary click pen a light blue one.
 - **A USB-to-RS-232 adapter.** An FTDI-based one (FT232R, `0403:6001`, or
   FT231X, `0403:6015`) is recommended. This project started on a Prolific PL2303
   (`067b:2303`), which kept locking up and dropping off USB. The udev rule in
   `packaging/` recognises all three; for another chip, add its USB ID.
-- **Linux** with kernel headers and build tools. Tested on Debian 13, kernel
-  7.2, KDE Plasma 6.3 on Wayland, libinput 1.28. Nothing here is
+- **Linux** with kernel headers and build tools. Tested on Debian 13, kernels
+  7.2 to 7.3, KDE Plasma 6.3 on Wayland, libinput 1.28. Nothing here is
   KDE-specific, except the notes on KDE's tablet settings.
 
 ```bash
@@ -37,8 +38,8 @@ cd calcomp-drawingboard3
 
 ## 1. Put the tablet in its Default setup
 
-The driver expects the **Default** setup: binary format 23, 9600 8N1, Run mode,
-1000 lpi. A power cycle restores it, as long as nobody ever pressed a **Save**
+The driver starts from the **Default** setup: binary format 23, 9600 8N1, Run mode,
+1000 lpi. (It then switches the tablet to format 21 itself, without saving it.) A power cycle restores it, as long as nobody ever pressed a **Save**
 key on the menu strip. If in doubt: tap `Config/Exit`, `Restore Default`,
 `Config/Exit` on the menu strip. Never press the Save keys.
 
@@ -72,8 +73,8 @@ make -C driver
 make -C driver test
 ```
 
-`make test` checks the packet decoder against about 9800 packets captured from
-a real tablet. It should end with every vector passing.
+`make test` checks the packet decoder against about 12,700 packets captured from
+a real tablet, with a click pen, a pressure pen and a puck. It should end with every vector passing.
 
 ## 4. Install it permanently
 
@@ -113,10 +114,10 @@ Pick "CalComp DrawingBoard III" to see the raw events. The full parameter list
 **Why a mouse and not a tablet:** by default the driver reports an absolute
 mouse, like a virtual machine's "USB tablet". Under KDE, a pen tablet's clicks
 were ignored by window controls and many buttons; a mouse's clicks work
-everywhere, including drawing in GIMP. The click pen and puck have no pressure or tilt, so
-nothing is lost. The pressure pen is recognised by itself and gets its own pen
-tablet device, with pressure. `tablet_mode=1` gives a real pen tablet if you want to
-experiment.
+everywhere, including drawing in GIMP. The click pen and puck have no pressure
+or tilt, so nothing is lost. A pressure pen is recognised by itself and gets a pen
+tablet device of its own (step 7). `tablet_mode=1` makes the click pen and puck a
+pen tablet too, if you want to experiment, but without pressure.
 
 Uninstall: `sudo packaging/uninstall.sh`.
 
@@ -254,27 +255,85 @@ short version follows.
    systemctl --user start calcomp-menud
    ```
 
-## 7. If something's wrong
+## 7. Set up a pressure pen
+
+Skip this if you don't have one. The driver recognises the pen as soon as it comes
+near the tablet, and switches to it and back by itself. It has its own input device,
+because a device with pen events is no longer treated as a mouse:
+
+| Setup | Device to use |
+|---|---|
+| driver only (option A) | `CalComp DrawingBoard III Pressure Pen` |
+| with `menud` (option B) | `CalComp DrawingBoard III Pressure Pen (mapped)`; the one without "(mapped)" is silent |
+
+**In GIMP:**
+
+1. Restart GIMP if it was open when the pen was set up.
+2. Under Edit → Input Devices, enable the device above.
+3. Pick a brush and the "Pressure Size" dynamics.
+4. Draw a slow stroke from very light to hard. The line should get wider.
+
+**If lines get thick too quickly,** make the pen need a firmer press. This works
+while you draw; values go from -100 (lighter press) to 100 (firmer press):
+
+```bash
+echo 50 | sudo tee /sys/module/calcomp_drv/parameters/pressure_curve
+```
+
+To keep it, add it to `/etc/modprobe.d/calcomp-drawingboard.conf`:
+
+```
+options calcomp_drv pressure_curve=50
+```
+
+**What to expect:**
+
+- The drawing area is the same as for the other tools. With `menud`, tapping a menu
+  button with the pressure pen works like a left click.
+- The pen's side buttons do nothing: the tablet sends pressure in their place.
+- KDE may ignore its taps on window controls and some buttons. Use the click pen
+  or the puck for those.
+- `pressure_pen=0` in the same file turns all this off. The pen then acts like a
+  click pen, without pressure.
+
+**Is it a pressure pen at all?** With the driver stopped, this records the pen in
+three formats and shows the pressure it sends:
+
+```bash
+sudo systemctl stop calcomp-attach@ttyUSB0
+```
+
+```bash
+python3 tools/pressure_test.py
+```
+
+```bash
+sudo systemctl start calcomp-attach@ttyUSB0
+```
+
+## 8. If something's wrong
 
 | Symptom | What to check |
 |---|---|
 | No device, `systemctl status 'calcomp-attach@*'` failing | `dmesg`; is `serport` loaded; is the adapter `/dev/ttyUSB0`? |
 | Device exists, pointer doesn't move | power light blinking: wake or re-battery the tool. "no valid size reply" in dmesg: restore the Default setup (step 1) and replug |
-| Garbage or nothing after replugging the adapter | the driver resets the tablet on attach; if it persists, power-cycle the tablet |
-| Strokes break up | raise `prox_timeout_ms` (default 150) live in `/sys/module/calcomp_drv/parameters/`; `tools/gaps.py` measures your adapter's gaps (driver detached) |
+| Garbage or nothing after replugging the adapter | the driver resets the tablet on attach; if it persists, switch the tablet off and on |
+| Tablet still dead a few seconds after switching it off and on | the driver sets it up again once a tool is in range; if it doesn't, restart it: `sudo systemctl restart calcomp-attach@ttyUSB0` |
+| Fast strokes break up, or extra clicks appear, with a cordless pen | replace the pen's batteries and clean the contacts first. `tools/stroke_test.py --loops` shows whether the pen loses its signal (driver stopped) |
+| Strokes still break up | `tools/rate_test.py` shows how evenly your adapter delivers data (driver stopped). Raising `prox_timeout_ms` (default 150) bridges longer pauses, but can join separate letters |
+| No pressure in GIMP | enable the right device and use a pressure dynamic (step 7); check that `pressure_pen` is Y in `/sys/module/calcomp_drv/parameters/` |
 | Pointer sticks at one height | a faulty strip (step 5): keep the drawing area off it |
-| Gaps and extra clicks only with the pen | a worn cordless pen (battery contacts); compare with the puck |
 | menud: `waiting for the tablet: Permission denied` | the udev rule isn't installed, or you're not on the active seat: `sudo menud/install-root.sh` |
 | menud: menus don't react, pointer covers only part of the board | the driver's `area_*` isn't 0: `calcomp-menud check` warns about it |
 | Button fires twice | raise `debounce_ms` in areas.toml |
 
-## 8. What's where
+## 9. What's where
 
 | Path | |
 |---|---|
 | `driver/` | the kernel driver, its tests and DKMS config ([README](../driver/README.md)) |
 | `packaging/` | install/uninstall scripts, systemd service, udev rule |
-| `tools/` | attach helper, byte monitor, capture recorder, gap meter, strip scanner |
+| `tools/` | attach helper, byte monitor, capture recorder, gap meter, strip scanner, pen tests |
 | `menud/` | the menu-button daemon ([README](../menud/README.md)) |
 | `docs/TABLET.md` | the tablet's specifications, protocol and commands |
 | `captures/` | real-tablet captures used by the tests and tools ([README](../captures/README.md)) |

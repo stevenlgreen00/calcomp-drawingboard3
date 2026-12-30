@@ -1,7 +1,7 @@
 # Captures
 
-Recordings from the real tablet (model 34180, cordless pen and 16-button
-puck). Only the ones the tests and tools use are published.
+Recordings from the real tablet (model 34180, cordless click pen, pressure pen and
+16-button puck). Only the ones the tests and tools use are published.
 
 | File | What it is | Used by |
 |---|---|---|
@@ -13,5 +13,6 @@ puck). Only the ones the tests and tools use are published.
 | `gaps-20261017-024933.json` | `tools/gaps.py`: pauses in the packet stream through a PL2303 adapter | reference for `prox_timeout_ms` |
 
 `driver/test/make_vectors.py` turns the three capture.py sessions into about
-9800 test vectors, and `make -C driver test` checks the kernel driver's decoder
-against them.
+9800 test vectors for format 23, and `driver/test/make_vectors_21.py` makes 2935 for
+format 21 from the tool-id recording. `make -C driver test` checks the kernel
+driver's decoders against them.

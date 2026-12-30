@@ -31,6 +31,7 @@
 #include <linux/slab.h>
 #include <linux/spinlock.h>
 #include <linux/timer.h>
+#include <linux/workqueue.h>
 
 #include "calcomp_proto.h"
 
@@ -44,6 +45,8 @@
 #define CALCOMP_RES_PER_MM	39	/* 1000 lpi = 39.37 units/mm */
 #define CALCOMP_REPLY_TIMEOUT_MS 1000
 #define CALCOMP_REPLY_MAX	48
+#define CALCOMP_SHORT_RUN	8	/* format 23 packets in a row that prove a power cycle */
+#define CALCOMP_RESTORE_TRIES	3	/* then stay in format 23 */
 
 /*
  * Sent as MSC_SERIAL with every packet. Unlike repeated key/abs values, MSC
@@ -278,9 +281,10 @@ struct calcomp {
 	struct timer_list prox_timer;
 
 	bool format_21;			/* streaming format 21, not 23 */
-	unsigned int pkt_len;
-	u8 pkt[CALCOMP_PACKET_LEN_21];
-	unsigned int idx;
+	struct calcomp_framer framer;
+	struct work_struct restore_work; /* back to format 21 after a power cycle */
+	bool restoring;			/* restore_work is queued or running */
+	unsigned int restore_tries;	/* since the last format 21 packet */
 	bool ready;			/* input device registered */
 	bool in_prox;
 	unsigned long last_packet;	/* pressure pen: jiffies of its last packet */
@@ -311,8 +315,6 @@ struct calcomp {
 	 */
 	bool held;			/* a button was down in the last packet */
 	bool suppress;			/* ignore buttons until all are released */
-	unsigned long resyncs;		/* packets cut short by a new sync byte */
-	unsigned long stray;		/* bytes outside any packet */
 	char phys[64];
 	char pen_phys[64];
 };
@@ -473,7 +475,7 @@ static void calcomp_process_packet(struct calcomp *cc)
 	bool tip;
 
 	if (cc->format_21) {
-		calcomp_decode_packet_21(cc->pkt, &p);
+		calcomp_decode_packet_21(cc->framer.pkt, &p);
 		if (!p.in_prox) {
 			if (cc->in_prox)
 				calcomp_prox_out(cc);
@@ -490,7 +492,7 @@ static void calcomp_process_packet(struct calcomp *cc)
 			return;
 		}
 	} else {
-		calcomp_decode_packet(cc->pkt, &p);
+		calcomp_decode_packet(cc->framer.pkt, &p);
 	}
 
 	cc->held = p.pen_buttons || p.puck_button >= 0;
@@ -620,26 +622,29 @@ static irqreturn_t calcomp_interrupt(struct serio *serio, unsigned char data,
 
 	/* A garbled byte can't be trusted; drop the packet it belongs to. */
 	if (flags & (SERIO_PARITY | SERIO_FRAME)) {
-		if (cc->idx)
-			cc->resyncs++;
-		cc->idx = 0;
+		calcomp_frame_drop(&cc->framer);
 		goto out;
 	}
 
-	if (data & CALCOMP_SYNC) {
-		if (cc->idx)
-			cc->resyncs++;
-		cc->idx = 0;
-	} else if (!cc->idx) {
-		cc->stray++;
-		goto out;
-	}
-
-	cc->pkt[cc->idx++] = data;
-	if (cc->idx == cc->pkt_len) {
-		cc->idx = 0;
+	if (calcomp_frame_byte(&cc->framer, data)) {
+		cc->restore_tries = 0;
 		if (cc->ready)
 			calcomp_process_packet(cc);
+	} else if (cc->framer.short_run >= CALCOMP_SHORT_RUN && cc->ready && !cc->restoring) {
+		cc->framer.short_run = 0;
+		if (cc->restore_tries++ < CALCOMP_RESTORE_TRIES) {
+			cc->restoring = true;
+			schedule_work(&cc->restore_work);
+		} else {
+			/* it doesn't obey: go on without pressure rather than not at all */
+			if (cc->in_prox)
+				calcomp_prox_out(cc);
+			cc->tool = CALCOMP_TOOL_PEN;	/* format 23 doesn't know the pressure pen */
+			cc->format_21 = false;
+			cc->framer.len = CALCOMP_PACKET_LEN;
+			dev_warn(&serio->dev,
+				 "tablet stays in format 23; pressure is off until the driver is restarted\n");
+		}
 	}
 
 out:
@@ -670,6 +675,25 @@ static int calcomp_send_list(struct calcomp *cc, const char * const *cmds)
 		msleep(cmd_delay_ms);
 	}
 	return 0;
+}
+
+/*
+ * The tablet was switched off and on (or only on, after the driver attached) and
+ * streams its Default format 23. The rest of the Default setup is what we want.
+ */
+static void calcomp_restore_work(struct work_struct *work)
+{
+	struct calcomp *cc = container_of(work, struct calcomp, restore_work);
+	unsigned long flags;
+
+	dev_info(&cc->serio->dev, "tablet is back in format 23 (power cycle?), setting it up again\n");
+	if (calcomp_send_list(cc, calcomp_stream_21_cmds))
+		dev_warn(&cc->serio->dev, "failed to send stream commands\n");
+
+	spin_lock_irqsave(&cc->lock, flags);
+	cc->framer.short_run = 0;
+	cc->restoring = false;
+	spin_unlock_irqrestore(&cc->lock, flags);
 }
 
 /*
@@ -868,10 +892,11 @@ static int calcomp_connect(struct serio *serio, struct serio_driver *drv)
 	cc->tool = CALCOMP_TOOL_PEN;
 	/* without the setup commands the tablet is in its Default format, 23 */
 	cc->format_21 = pressure_pen && !tablet_mode && send_init;
-	cc->pkt_len = cc->format_21 ? CALCOMP_PACKET_LEN_21 : CALCOMP_PACKET_LEN;
+	cc->framer.len = cc->format_21 ? CALCOMP_PACKET_LEN_21 : CALCOMP_PACKET_LEN;
 	spin_lock_init(&cc->lock);
 	init_completion(&cc->reply_done);
 	timer_setup(&cc->prox_timer, calcomp_prox_timer, 0);
+	INIT_WORK(&cc->restore_work, calcomp_restore_work);
 
 	for (i = 0; i < CALCOMP_PUCK_BUTTONS; i++) {
 		const int *def = tablet_mode ? calcomp_tablet_puck_keys : calcomp_mouse_puck_keys;
@@ -936,7 +961,8 @@ static int calcomp_connect(struct serio *serio, struct serio_driver *drv)
 		calcomp_register_pen(cc);
 
 	spin_lock_irqsave(&cc->lock, flags);
-	cc->idx = 0;
+	cc->framer.idx = 0;
+	cc->framer.short_run = 0;
 	cc->ready = true;
 	spin_unlock_irqrestore(&cc->lock, flags);
 
@@ -958,12 +984,20 @@ fail_free:
 static void calcomp_disconnect(struct serio *serio)
 {
 	struct calcomp *cc = serio_get_drvdata(serio);
+	unsigned long flags;
+
+	/* restore_work isn't queued again once ready is off, and must not outlive the port */
+	spin_lock_irqsave(&cc->lock, flags);
+	cc->ready = false;
+	spin_unlock_irqrestore(&cc->lock, flags);
+	cancel_work_sync(&cc->restore_work);
 
 	/* No more interrupts after this, so the timer can't be re-armed. */
 	serio_close(serio);
 	timer_delete_sync(&cc->prox_timer);
 
-	dev_dbg(&serio->dev, "%lu resyncs, %lu stray bytes\n", cc->resyncs, cc->stray);
+	dev_dbg(&serio->dev, "%lu resyncs, %lu stray bytes\n", cc->framer.resyncs,
+		cc->framer.stray);
 
 	if (cc->pen)
 		input_unregister_device(cc->pen);

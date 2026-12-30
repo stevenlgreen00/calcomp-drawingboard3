@@ -4,7 +4,9 @@ A kernel input driver for the CalComp (GTCO) DrawingBoard III serial
 digitizer. It works with a USB-to-serial adapter. By default the tablet appears
 as an **absolute-position mouse**: the pen and the 16-button puck move the
 pointer directly to where they are on the tablet, with real left, middle and
-right buttons. With `tablet_mode=1` it appears as a pen tablet instead.
+right buttons. A **pressure-sensitive pen** is recognised by itself and appears as a
+separate pen tablet with pressure. With `tablet_mode=1` the pen and puck appear as
+a pen tablet instead, without pressure.
 
 It's a **serio driver**, the same design mainline uses for serial tablets such
 as `wacom_serial4`. A small helper (`tools/calcomp_attach.py`) hands the serial
@@ -43,7 +45,7 @@ sudo python3 ../tools/calcomp_attach.py /dev/ttyUSB0
 ```
 
 The attach helper stays in the foreground while the tablet is in use. On
-attach, the driver sends the setup commands, which takes about 3 s, and logs
+attach, the driver sends the setup commands, which takes about 6 s, and logs
 what it found, something like:
 
 ```bash
@@ -126,10 +128,12 @@ systemctl status 'calcomp-attach@*'
 journalctl -u 'calcomp-attach@*' -b
 ```
 
-The tablet's Default setup already streams format 23 with increment off.
-So if the tablet is switched on *after* the adapter was attached, it still
-works, even though it missed the setup commands. It just reports the
-fallback size if the size query went unanswered.
+If the tablet is switched off and on while the driver is attached, it goes back to
+its Default format 23. The driver notices this as soon as a tool is in range, and
+switches it to format 21 again within about 1.5 seconds (`dmesg` says so). If the
+tablet doesn't obey after three tries, the driver goes on in format 23, without
+pressure. The same happens if the tablet is only switched on after the adapter was
+attached; it then has the fallback size, because the size query went unanswered.
 
 To set module parameters permanently, create
 `/etc/modprobe.d/calcomp-drawingboard.conf`, for example:
@@ -254,14 +258,16 @@ The details are in `../NOTES.md`.
   commands at any time, and line noise from plugging the adapter in can leave it
   stopped or misconfigured. Then it sets format 23 and 1000 lpi, runs the ID and
   size queries in incremental run mode (quiet while a tool rests), switches to
-  format 21 with pressure at 100 packets/s (unless `pressure_pen=0`), and finishes with plain run mode (`ESC%R`), which streams continuously while a tool is in
+  format 21 with pressure at 100 packets/s (unless `pressure_pen=0`), and finishes
+  with plain run mode (`ESC%R`), which streams continuously while a tool is in
   range.
 - **Tool gone:** out-of-proximity reports are off, so the tablet just stops
   sending when the tool leaves. After `prox_timeout_ms` without packets the
   driver releases any held buttons. The tablet sends every 8–10 ms, but USB-serial
   adapters deliver in bursts (gaps of 16–40 ms are normal, with occasional
-  60–120 ms dropouts), so the default is 150 ms. If strokes break up, raise it
-  (`tools/gaps.py` measures the gaps).
+  60–120 ms dropouts), so the default is 150 ms. If strokes break up, check the
+  pen's batteries first. A higher value bridges longer pauses, but as a straight
+  line, and can join separate letters.
 - **One puck button at a time:** the puck sends a button number, not a
   bitmask. Holding two buttons reports only one of them.
 - **Y is flipped:** the tablet's origin is bottom-left, and input devices use
@@ -287,6 +293,9 @@ because a device with pen events is no longer treated as a mouse.
   every 70 ms. `tools/rate_test.py` measures this for your adapter.
 - libinput takes 50 ms without events for the pen leaving, so the driver repeats
   `MSC_SERIAL` during gaps, until `prox_timeout_ms`.
+- After a quick lift the pen goes out of range, and when it returns the tablet can
+  repeat the old pressure for a few packets. The driver can't tell that from a real
+  touch, so two quick strokes can be joined.
 - Format 21 has pressure in place of the button byte, so the pressure pen's side
   buttons aren't reported.
 - KDE limits pen tablets: tip taps may not click window controls and some
@@ -319,9 +328,15 @@ and a pen's `BTN_RIGHT`/`BTN_MIDDLE` are ignored. Details:
 
 ## Troubleshooting
 
-- **Fast strokes break up:** first replace the pen's batteries. A weak pen loses its
-  signal for 80-300 ms at a time; fresh cells took one from about half the time lost
-  to none. `tools/format_loss_test.py` measures it for the click pen.
+- **The tablet was switched off and on, and nothing moves after a few seconds:**
+  restart the driver: `sudo systemctl restart calcomp-attach@ttyUSB0`.
+- **Fast strokes break up:** first replace the pen's batteries and clean the
+  contacts. A weak pen loses its signal for 80–300 ms at a time; with fresh cells
+  both test pens had no pauses at all. `tools/stroke_test.py --loops` measures it.
+- **No pressure:** `pressure_pen` must be Y and `tablet_mode` N (in
+  `/sys/module/calcomp_drv/parameters/`), and "CalComp DrawingBoard III Pressure Pen"
+  must be in `/proc/bus/input/devices`. `tools/pressure_test.py` shows whether the
+  pen sends pressure at all.
 - **No events, and the tablet's power light blinks:** the tool isn't sensed.
   Press a button to wake it (tools sleep after 1–5 min), or replace the
   batteries (pen: two 393 silver-oxide cells; cordless puck: two AAA).
@@ -342,8 +357,21 @@ and a pen's `BTN_RIGHT`/`BTN_MIDDLE` are ignored. Details:
 - `calcomp_drv.c`: the driver
 - `calcomp_proto.h`: packet decoding, shared with the userspace test
 - `Kbuild`, `Makefile`: out-of-tree build (`make`, `make test`, `sudo make install`)
-- `test/`: decoder test against the captures in `../captures`
+- `test/`: decoder tests for formats 21 and 23 against the captures in `../captures`
 - `../tools/calcomp_attach.py`: attach helper (the `inputattach` equivalent)
 - `dkms.conf`, `../packaging/`: permanent install (DKMS, systemd service, udev rule, install/uninstall scripts)
 - `../tools/scan_bands.py`: finds faulty strips in the sensing grid and suggests an active area
-- `../tools/gaps.py`: measures pauses in the packet stream, for tuning `prox_timeout_ms` (driver detached)
+- `../tools/gaps.py`: measures pauses in the packet stream in format 23, for tuning `prox_timeout_ms`
+- `../tools/pressure_test.py`: is this pen pressure sensitive, and in which formats?
+- `../tools/tool_id_test.py`: records what tells the pressure pen, click pen and puck apart
+- `../tools/rate_test.py`: how evenly packets arrive at several formats and rates
+- `../tools/stroke_test.py`: does a pen lose its signal while writing (`--loops`: without lifting; `--pen pressure|click`)?
+- `../tools/format_loss_test.py`: compares the click pen's signal loss in formats 23 and 21
+
+`gaps.py` and the tools below it need the port, so stop the driver first and start it again afterwards:
+
+```bash
+sudo systemctl stop calcomp-attach@ttyUSB0
+python3 tools/stroke_test.py --loops        # from the project folder
+sudo systemctl start calcomp-attach@ttyUSB0
+```

@@ -33,7 +33,11 @@ Behaviour details:
 - A menu triggers on the press. A second press on the same menu within
   `debounce_ms` (250 ms) is ignored, because the pen's tip can bounce.
 - The pressure pen works the same way. Outside the drawing area it counts as out of
-  range, and a tip press on a menu acts as the left button.
+  range, and a tip press on a menu acts as the left button (so a menu with
+  `buttons` set needs `"left"` in it). A stroke that starts in the drawing area
+  goes on at its edge; one that starts outside doesn't draw until the tip is lifted.
+- The pressure pen's device is found by name: the `device` in areas.toml followed by
+  ` Pressure Pen`. The daemon looks for it once a second, so it needs no setting.
 - If the tablet disappears (replug, driver reattach), the daemon releases any
   held buttons and waits for the tablet to come back. The virtual devices stay.
 
@@ -216,7 +220,8 @@ The daemon holds the grab, so stop it first; `measure` says so if you forget.
 `measure` grabs the tablet itself, so the pointer doesn't move while it runs.
 It shows the live position in counts and inches, and what's there according
 to your config (drawing, menu name, FAULTY STRIP). Each button press marks a
-point. Every two marks print a ready-to-paste rectangle:
+point, and so does the pressure pen's tip. Every two marks print a ready-to-paste
+rectangle:
 
 ```
 mark 1: x 980, y 8990 (left) 
@@ -280,16 +285,17 @@ evtest
 ```
 
 With no argument, `evtest` lists the devices: pick
-`CalComp DrawingBoard III (mapped)` or `(menu keys)`. While the daemon runs,
-the original `CalComp DrawingBoard III` device shows nothing, because it's
-grabbed.
+`CalComp DrawingBoard III (mapped)`, `(menu keys)` or `Pressure Pen (mapped)`.
+While the daemon runs, the driver's own devices (without `(mapped)`) show nothing,
+because they're grabbed.
 
 ```bash
 libinput debug-events --device /dev/input/eventN
 ```
 
 `libinput list-devices` should list the mapped device with `Capabilities:
-pointer` (not `tablet`), and `(menu keys)` as a keyboard.
+pointer` (not `tablet`), `Pressure Pen (mapped)` with `tablet`, and `(menu keys)` as
+a keyboard.
 
 Unit tests (no devices needed):
 

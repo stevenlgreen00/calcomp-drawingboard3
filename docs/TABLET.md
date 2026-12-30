@@ -9,8 +9,8 @@ driver. Where the two disagree, the measured behaviour is given and the
 difference noted.
 
 Tested hardware: **model 34180** (18" × 12" active area), firmware
-`70171A 07/14/94 16906-4`, product string `CalComp 3400`, with a cordless pen
-and a cordless 16-button cursor (puck).
+`70171A 07/14/94 16906-4`, product string `CalComp 3400`, with a cordless click
+pen, a cordless pressure pen and a cordless 16-button cursor (puck).
 
 The original PDFs are not included here, because they're GTCO's copyrighted
 documents. They were distributed on GTCO CalComp's legacy support pages, titled
@@ -26,6 +26,8 @@ Contents:
 [Configuration keys](#configuration-keys-menu-strip) ·
 [Modes](#operating-modes) ·
 [Format 23](#format-23-the-default-binary-format) ·
+[Format 21](#format-21-identifies-the-tool-with-pressure) ·
+[Pressure](#pressure) ·
 [Commands](#host-commands) ·
 [Init sequence](#a-working-init-sequence) ·
 [Quirks](#behaviour-and-quirks-measured)
@@ -117,9 +119,10 @@ FTDI-based adapter (FT232R or FT231X) is the safer choice.
   confuse the tablet. Tell it to ignore the adapter
   (`ENV{ID_MM_DEVICE_IGNORE}="1"`; `packaging/99-calcomp-drawingboard.rules`
   does this).
-- USB-serial adapters deliver data in bursts: gaps of 16–40 ms between reads
-  are normal, with occasional 60–120 ms dropouts, even though the tablet sends
-  every 8 ms.
+- USB-serial adapters deliver data in bursts: with format 23 at 125 pps, gaps of
+  16–40 ms between reads are normal, with occasional 60–120 ms dropouts, even though
+  the tablet sends every 8 ms. How full the line is matters; see
+  [Quirks](#behaviour-and-quirks-measured).
 
 ## Setups (presets)
 
@@ -220,8 +223,15 @@ buttons reports only one. The packet doesn't identify the tool until a button
 is pressed: a hovering pen and a hovering puck look the same.
 
 With pressure data on, B1's C4..C0 carry pressure (0–31) instead. With tilt
-data on, two bytes of X/Y tilt follow. Other binary formats (20 ATF, 22, 26, 28, 30 Summagraphics, 31) and the ASCII formats are documented in
-*DrawingBoard III Commands*. They aren't used here, except format 21:
+data on, two bytes of X/Y tilt follow. Other binary formats (20 ATF, 22, 26, 28,
+30 Summagraphics, 31) and the ASCII formats are documented in *DrawingBoard III
+Commands*. Of those, this project only uses format 21, below.
+
+**Corrections to other sources:** a widely copied protocol write-up has the
+format 23 packet layout wrong. The old X.Org `xf86-input-calcomp` driver gets
+the layout right, but reads Y without masking B4 and has a buggy button-change
+routine. Use the table above, which was checked against about 9800 captured
+packets (`driver/test`).
 
 ## Format 21 (identifies the tool, with pressure)
 
@@ -248,13 +258,27 @@ B7       0     0   BD   C4   C3   C2   C1   C0     pen, puck
   the puck code is the button number **plus one** (button 0 = `00001`).
 
 Measured on firmware 70171A with `tools/tool_id_test.py`. Of the puck's buttons
-only 0 was pressed there; the others follow the reference.
+only 0 was pressed there; the others follow the reference. `driver/test` checks the
+decoder against 2935 recorded packets.
 
-**Corrections to other sources:** a widely copied protocol write-up has the
-format 23 packet layout wrong. The old X.Org `xf86-input-calcomp` driver gets
-the layout right, but reads Y without masking B4 and has a buggy button-change
-routine. Use the table above, which was checked against about 9800 captured
-packets (`driver/test`).
+## Pressure
+
+A pressure pen (black ring) sends pressure once `ESC%VA1` is given. The click pen
+and the puck send none. How it's reported depends on the format:
+
+| Format | Bytes | Pressure range | Pen buttons | Identifies the tool |
+|---|---|---|---|---|
+| 23 | 6 | 0–31 | no, replaced by pressure | no |
+| **21** (used here) | 7 | −32–31 | no, replaced by pressure | **yes, even hovering** |
+| 22 | 7 | 0–255, in a byte *before* the sync byte | yes | no |
+| 20 | 10 | 0–127 | yes | not tested |
+
+- Format 22's pressure byte can have bit 7 set, so it can be mistaken for the start
+  of a packet.
+- The pen reaches full pressure with a fairly light press.
+- When the pen comes back into range, the tablet can repeat the last pressure for a
+  few packets (about nine in one recording) before it sends a new one. A quick
+  lift can therefore look like a pause within a stroke.
 
 ## Host commands
 
@@ -304,7 +328,7 @@ Format: `ESC % <command> CR` (0x1B 0x25 … 0x0D).
 | `ESC%C1N81` | serial format (here 8N1) |
 | `ESC%^n` | output format *n* (e.g. `ESC%^23`) |
 | `ESC%JRn,0` | resolution *n* lines per inch (e.g. `ESC%JR1000,0`) |
-| `ESC%Wn` | data rate |
+| `ESC%Wn` | data rate in packets/s, e.g. `ESC%W100`. 75, 100 and 110 were measured and are accurate |
 | `ESC%Xn` / `ESC%Yn` | increment in X / Y (counts) |
 | `ESC%Zn` | out-of-proximity setting |
 | `ESC%L0` / `ESC%L1` | line feed off / on (the old X.Org driver calls this "origin"; it isn't) |
@@ -333,7 +357,10 @@ the old X.Org driver, and corrected on the real tablet:
 3. Queries: `ESC%__V`, `ESC%__p`, `ESC%VS`. Packets from a moving tool can
    arrive mixed in with the replies. Skip any sync byte and the 5 bytes after
    it in text replies, and require two identical `VS` replies.
-4. `ESC%X0`, `ESC%Y0`, `ESC%R`: increment off and plain run mode, so the
+4. For the pressure pen: `ESC%^21`, `ESC%VA1`, `ESC%W100`: format 21, pressure on,
+   100 packets/s. This comes after the queries, whose replies are easier to pick out
+   among 6-byte packets. Left out with `pressure_pen=0` or `tablet_mode=1`.
+5. `ESC%X0`, `ESC%Y0`, `ESC%R`: increment off and plain run mode, so the
    tablet streams continuously while a tool is in range.
 
 **Order matters:** `ESC%IR` turns increment mode back on. If it's sent after
@@ -343,22 +370,37 @@ the old X.Org driver, and corrected on the real tablet:
 
 - **Packet rate:** one packet every 8 ms (125 pps) while a tool is in range,
   including when it's resting (in run mode with increment off).
+- **Leave pauses on the line:** at 9600 baud, 7-byte packets at 125 pps use over 90 %
+  of it. A PL2303 adapter then passes data on only about every 70 ms, probably because
+  it sees no pause and waits for its 64-byte buffer to fill. Measured with a resting
+  puck (`tools/rate_test.py`):
+
+  | Format | Rate | Median gap | Longest gap |
+  |---|---|---|---|
+  | 23 (6 bytes) | 125 pps | 22 ms | 80 ms |
+  | 21 (7 bytes) | 125 pps | 70 ms | 71 ms |
+  | 21 (7 bytes) | 110 pps | 9 ms | 28 ms |
+  | **21 (7 bytes)** | **100 pps** | **10 ms** | **20 ms** |
+  | 21 (7 bytes) | 75 pps | 13 ms | 15 ms |
 - **No "tool left" message:** the tablet just stops. A host needs a timeout.
   150 ms works well with USB-serial adapters, given the bursty delivery
   described above.
 - **Identical packets while still:** a resting tool sends the same position
   again and again. On Linux, the input layer drops repeated values, so a driver
   that wants to show the tool is still there must send something that changes
-  (this driver uses `MSC_SERIAL` in tablet mode).
-- **Cordless pen dropouts:** a worn cordless pen can go silent for 80–320 ms
-  during fast strokes. The puck on the same tablet didn't, so suspect the pen
-  (battery contacts) before the tablet.
+  (this driver uses `MSC_SERIAL` for the pressure pen and in tablet mode).
+- **Cordless pen dropouts mean weak batteries:** a pen can go silent for 80–320 ms
+  during fast strokes, and the tablet then reports the tip as up for a moment after
+  it returns. In fast loops drawn without lifting, a click pen lost 2.8–6.5 of every
+  8 seconds; with fresh cells it lost none, and the tip stayed down 100 % of the time.
+  The pressure pen went from 7 pauses in 15 s to none.
 - **Faulty grid strips:** old tablets can have a damaged wire in the sensing
   grid. Along that strip the position sticks at one value and then jumps,
   across the full width. The test tablet has two (top-origin y ≈ 600–950 and
   ≈ 6800–8400 counts). `tools/scan_bands.py` finds them.
-- **Power cycle:** the tablet returns to its Default setup and streams on its
-  own, so it keeps working if it's switched on after the computer attached it.
+- **Power cycle:** the tablet returns to its Default setup (format 23, 125 pps) and
+  streams on its own. A host that had chosen another format has to notice and
+  set it up again; the driver recognises it by the 6-byte packets.
 
 Development details, with the captures behind each finding, are in
 [`../NOTES.md`](../NOTES.md).

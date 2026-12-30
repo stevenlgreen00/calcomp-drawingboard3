@@ -11,6 +11,9 @@ source, GTCO's PDFs (summarised in `docs/TABLET.md`) and most raw captures (see
 `captures/README.md` for the ones that are).
 
 ## Scope (decided 2026-10-16)
+*Extended 2026-12-30: the driver also uses format 21, for the pressure pen; see
+"Automatic switching for the pressure pen".*
+
 The driver targets **only the tablet's Default setup**: the original binary
 format 23, 9600 8N1, Run mode, 1000 lpi. This is the same setup the old X.Org
 driver used. The menu strip is for configuring the tablet itself, not for
@@ -326,7 +329,8 @@ helper isn't installed yet), and a build from just the DKMS source set.
   passes. **Verified 2026-10-17 04:40:** reinstalled; after unplugging and
   replugging the adapter, the pen and puck work. Setup now takes about 6 s, so
   install.sh polls up to 15 s for the device.
-- **Tablet power cycle while attached: works** (2026-10-17). The tablet
+- **Tablet power cycle while attached: works** (2026-10-17; fixed again for
+  format 21 on 2026-12-30, see "Automatic switching for the pressure pen"). The tablet
   comes back in its Default setup, which streams by itself; no re-setup needed.
 
 ## Puck button 1 = BTN_TOUCH (2026-10-17)
@@ -496,7 +500,16 @@ Every packet of every recording was consistent, hovering and pressed:
   the tip down (captures/strokes-20261230-033726.json, -033800.json; before: 7 and 10).
   In GIMP (captures/libinput-pressure3.log) 17 strokes all ended on lifting, light
   ones stayed at 8-32 % pressure, 58 levels in all, 17 % of samples at maximum. With
-  no pauses left, `prox_timeout_ms` can go back to 150.
+  no pauses left, `prox_timeout_ms` can go back to 150. It was set back the same day.
+- **Power cycle bug, found while updating the docs, and fixed:** a tablet switched off
+  and on streams format 23 again, and the driver, expecting 7-byte packets, dropped
+  all of it (12,138 recorded bytes: 2023 packets with length 6, none with 7). Framing
+  moved to `calcomp_frame_byte()`, which counts 6-byte packets in a row; after 8,
+  `calcomp_restore_work()` sends the format 21 stream commands again. After 3 failed
+  tries the driver goes on in format 23. Framer tests: every recorded format 23
+  packet is recognised as short, and no format 21 packet or lost byte is.
+  **Verified on the tablet:** switched off and on while attached, it recovered on the
+  first try (kernel log 04:18:45); the user confirmed it works.
 - **`prox_timeout_ms=250` on this machine (user's choice):** set live and in
   /etc/modprobe.d/calcomp-drawingboard.conf, both verified. Its effect on strokes in
   GIMP hasn't been confirmed yet. The driver's default stays 150, because the pauses

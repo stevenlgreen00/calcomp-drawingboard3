@@ -9,13 +9,16 @@ optional **menu buttons** on the parts of the board outside the drawing area.
 
 - **Kernel driver** (`driver/`): a serio input driver. It sets the tablet up,
   decodes its binary formats 21 and 23, and reports an absolute-position mouse
-  (or, optionally, a pen tablet). A pressure-sensitive pen is recognised by itself
-  and reported as a pen tablet with pressure. Pen tip and barrel buttons, and all 16 puck
+  (or, optionally, a pen tablet). Pen tip and barrel buttons, and all 16 puck
   buttons, are mapped. It installs through DKMS and starts automatically when
   the adapter is plugged in.
+- **Pressure pen:** the tablet says which tool is on it, so a pressure-sensitive
+  pen is recognised by itself and works as a pen tablet with pressure, for example
+  in GIMP. The click pen and the puck stay a mouse; there's nothing to switch.
 - **Tools** (`tools/`): the attach helper (an `inputattach` for CalComp), a
-  live byte monitor, a guided capture recorder, a stream-gap meter, and a
-  scanner that finds faulty strips in an old tablet's sensing grid.
+  live byte monitor, a guided capture recorder, a stream-gap meter, a
+  scanner that finds faulty strips in an old tablet's sensing grid, and tests for
+  pens (pressure, signal loss, weak batteries).
 - **Menu daemon** (`menud/`): maps a chosen drawing area onto the screen and
   turns the rest of the board into buttons that send key combos or run
   commands. It's configured with a TOML file, prints a 1:1 template (tiled
@@ -29,10 +32,11 @@ optional **menu buttons** on the parts of the board outside the drawing area.
 ## Status
 
 Tested on a model 34180 (18" × 12", firmware `70171A 07/14/94 16906-4`) with a
-cordless pen and a cordless 16-button puck. The adapter was a Prolific PL2303,
-on Debian 13 (kernel 7.2) with KDE Plasma 6.3 on Wayland. In daily use: the
-pointer, clicks, drag and drawing in GIMP, survival across reboot and
-replugging, and the menu buttons. Other DrawingBoard III sizes should work: the
+cordless click pen, a cordless pressure pen and a cordless 16-button puck. The
+adapter was a Prolific PL2303, on Debian 13 (kernels 7.2 to 7.3) with KDE Plasma
+6.3 on Wayland. In daily use: the pointer, clicks, drag and drawing in GIMP,
+survival across reboot and replugging, and the menu buttons. The pressure pen was
+added in December 2026 and tested in GIMP. Other DrawingBoard III sizes should work: the
 driver asks the tablet for its size. The 4-button puck and the corded tools
 weren't available to test.
 
@@ -53,9 +57,11 @@ make -C driver test
 sudo packaging/install.sh
 ```
 
-Plug in the tablet's USB-serial adapter. The pointer follows the pen or puck.
+Switch the tablet on and plug in its USB-serial adapter. The pointer follows the
+pen or puck, and a pressure pen works as a pen tablet.
 Then follow [docs/GUIDE.md](docs/GUIDE.md) to check for faulty strips, choose
-a drawing area, and (optionally) set up menu buttons with `menud`.
+a drawing area, set up a pressure pen, and (optionally) add menu buttons with
+`menud`.
 
 ## Layout
 
@@ -63,9 +69,9 @@ a drawing area, and (optionally) set up menu buttons with `menud`.
 |---|---|
 | [`driver/`](driver/README.md) | kernel driver, decoder tests, DKMS config, module parameters |
 | `packaging/` | install/uninstall scripts, systemd service, udev rule |
-| `tools/` | attach helper, monitor, capture, gap meter, strip scanner (Python, standard library only) |
+| `tools/` | attach helper, monitor, capture, gap meter, strip scanner, pen tests (Python, standard library only) |
 | [`menud/`](menud/README.md) | menu-button daemon, example layouts, template printing |
-| [`docs/TABLET.md`](docs/TABLET.md) | specifications, setups, configuration keys, format 23, host commands, quirks |
+| [`docs/TABLET.md`](docs/TABLET.md) | specifications, setups, configuration keys, formats 21 and 23, host commands, quirks |
 | [`docs/GUIDE.md`](docs/GUIDE.md) | from unboxing to menu buttons, step by step |
 | [`captures/`](captures/README.md) | real-tablet captures used by the tests |
 | [`NOTES.md`](NOTES.md) | development log |

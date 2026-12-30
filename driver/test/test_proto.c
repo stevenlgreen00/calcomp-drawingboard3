@@ -90,6 +90,58 @@ static int test_21(const char *path)
 	return fail;
 }
 
+/*
+ * Run a vector file's packets through the framer as one byte stream. Returns the
+ * number of packets found, and the longest run of short ones.
+ */
+static int frame_file(const char *path, unsigned int src_len, unsigned int want_len,
+		      unsigned int *max_run)
+{
+	struct calcomp_framer fr = { .len = want_len };
+	char line[256];
+	unsigned int i, b;
+	int n = 0;
+	FILE *f = fopen(path, "r");
+
+	*max_run = 0;
+	if (!f)
+		return -1;
+	while (fgets(line, sizeof(line), f)) {
+		for (i = 0; i < src_len; i++) {
+			sscanf(line + 2 * i, "%2x", &b);
+			n += calcomp_frame_byte(&fr, b);
+			if (fr.short_run > *max_run)
+				*max_run = fr.short_run;
+		}
+	}
+	fclose(f);
+	return n;
+}
+
+/* A power cycle (format 23 while 21 is expected) must show, and nothing else may. */
+static int test_framer(const char *f23, const char *f21)
+{
+	unsigned int run;
+	int n, n21, fail = 0;
+
+	n = frame_file(f23, 6, 6, &run);
+	if (n <= 0 || run) {
+		printf("FAIL framer, format 23: %d packets, short run %u\n", n, run);
+		fail++;
+	}
+	n21 = frame_file(f21, 7, 7, &run);
+	if (n21 <= 0 || run) {
+		printf("FAIL framer, format 21: %d packets, short run %u\n", n21, run);
+		fail++;
+	}
+	if (frame_file(f23, 6, 7, &run) || (int)run != n - 1) {
+		printf("FAIL framer, format 23 while expecting 21: short run %u of %d\n", run, n);
+		fail++;
+	}
+	printf("framer: %d format 23 and %d format 21 packets, %d failures\n", n, n21, fail);
+	return fail;
+}
+
 int main(int argc, char **argv)
 {
 	char hex[16], btn[32], step[64];
@@ -177,6 +229,24 @@ int main(int argc, char **argv)
 	}
 
 	fail += test_21(argv[2]);
+	fail += test_framer(argv[1], argv[2]);
+
+	/* one lost byte in format 21 is one short packet, not a power cycle */
+	{
+		const u8 pk[7] = { 0xf0, 1, 2, 3, 4, 5, 6 };
+		struct calcomp_framer fr = { .len = CALCOMP_PACKET_LEN_21 };
+		int good = 0, j;
+
+		for (i = 0; i < 20; i++)
+			for (j = 0; j < 7; j++)
+				if (!(i % 2 && j == 3))
+					good += calcomp_frame_byte(&fr, pk[j]);
+		if (good != 10 || fr.short_run > 1) {
+			printf("FAIL framer, lost bytes: %d packets, short run %u\n",
+			       good, fr.short_run);
+			fail++;
+		}
+	}
 
 	/* pressure curves: 0 stays 0, every touch registers, never decreasing, full range */
 	for (i = -150; i <= 150; i += 25) {
